@@ -18,8 +18,6 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED
-from concurrent.futures import wait as _wait_all
 
 import mlx.core as mx
 import numpy as np
@@ -77,12 +75,33 @@ class _GpuKeepalive:
         self._inflight: list = []
 
     def wait(self, futures, first: bool = False) -> None:
-        when = FIRST_COMPLETED if first else ALL_COMPLETED
-        while True:
-            done, pending = _wait_all(futures, timeout=_KEEPALIVE_PERIOD_S,
-                                      return_when=when)
-            if not pending or (first and done):
+        futs = list(dict.fromkeys(futures))
+        if not futs:
+            return
+        if first:
+            if any(f.done() for f in futs):
                 return
+            ev = threading.Event()
+            on_done = lambda _f, _e=ev: _e.set()
+            for f in futs:
+                f.add_done_callback(on_done)
+        else:
+            pending = [f for f in futs if not f.done()]
+            if not pending:
+                return
+            ev = threading.Event()
+            lock = threading.Lock()
+            rem = [len(pending)]
+
+            def on_done(_f, _e=ev, _l=lock, _r=rem):
+                with _l:
+                    _r[0] -= 1
+                    if _r[0] == 0:
+                        _e.set()
+
+            for f in pending:
+                f.add_done_callback(on_done)
+        while not ev.wait(_KEEPALIVE_PERIOD_S):
             y = self._x + 1
             mx.async_eval(y)
             self._inflight.append(y)

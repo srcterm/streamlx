@@ -216,12 +216,31 @@ class StandardMoEAdapter:
             [mx.concatenate(got[i], axis=1) for i in want], axis=-1)
 
     # -- a step's tokens in one forward (PipelinedDecoder._mode) ------------
+    @staticmethod
+    def _stays_trimmable(cache, add: int) -> bool:
+        """Whether every cache entry will still be trimmable after `add`
+        tokens (RotatingKVCache stops being trimmable once it wraps)."""
+        for c in cache:
+            if hasattr(c, "caches"):
+                if not StandardMoEAdapter._stays_trimmable(c.caches, add):
+                    return False
+                continue
+            if not c.is_trimmable():
+                return False
+            mx_sz = getattr(c, "max_size", None)
+            if mx_sz is not None:
+                off = getattr(c, "offset", getattr(c, "_offset", None))
+                if off is None or off + add >= mx_sz:
+                    return False
+        return True
+
     def verify(self, toks, cache):
         """The step's tokens through the model in one forward: (logits
         [1, K, V], the head's rows, what rollback() needs)."""
         from .pipeline import snapshot_cache
 
-        snap = [snapshot_cache(c) for c in cache]
+        snap = (None if self._stays_trimmable(cache, len(toks))
+                else [snapshot_cache(c) for c in cache])
         logits, rows = self.forward_taps(mx.array([toks]), cache)
         return logits, rows, SimpleNamespace(snap=snap, toks=toks)
 

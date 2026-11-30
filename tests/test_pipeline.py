@@ -150,6 +150,39 @@ class Rollback(unittest.TestCase):
                     self.assertEqual(same, n)
                     self.assertEqual(rolled > 0, wrong > 0)
 
+    def test_stream0_not_snapshotted(self):
+        m, pools = self.ck.streaming(8)
+        ad = adapter_for(m, None)
+        cache = self.caches(m, None)
+        mx.eval(m(mx.array([PROMPT]), cache=cache))
+        dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=3,
+                               adaptive=False, self_gate=False)
+        _, _, snaps = dec.step([1, 2, 3], len(PROMPT))
+        self.assertTrue(all(layer_snaps[0] is None for layer_snaps in snaps))
+        self.assertTrue(all(layer_snaps[1] is not None
+                            and layer_snaps[2] is not None
+                            for layer_snaps in snaps))
+
+    def test_verify_skips_trimmable_snapshot_and_handles_wrap(self):
+        m, _ = self.ck.held()
+        ad = adapter_for(m, None)
+        # Pure KVCache: stays trimmable -> verify takes no snapshot
+        kv = self.caches(m, None)
+        mx.eval(m(mx.array([PROMPT]), cache=kv))
+        _, _, rec = ad.verify([1, 2, 3], kv)
+        self.assertIsNone(rec.snap)
+        ad.rollback(kv, rec, 1)
+        self.assertEqual(kv[0].offset, len(PROMPT) + 1)
+
+        # RotatingKVCache about to wrap on this verify step -> must snapshot
+        rot = self.caches(m, len(PROMPT) + 2)
+        mx.eval(m(mx.array([PROMPT]), cache=rot))
+        self.assertTrue(rot[0].is_trimmable())
+        _, _, rec = ad.verify([1, 2, 3], rot)
+        self.assertIsNotNone(rec.snap)
+        ad.rollback(rot, rec, 1)
+        self.assertEqual(rot[0].offset, len(PROMPT) + 1)
+
 
 class OneForward(unittest.TestCase):
     """A model whose experts are all in memory checks a step's drafts in one

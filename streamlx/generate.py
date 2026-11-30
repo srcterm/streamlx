@@ -156,7 +156,8 @@ def main() -> int:
         if pre >= budget:      # the pools stay: what fits whole is read now
             resize_pools(pools, room)
         done = 0
-        for n in sizes:
+        first_mx = None
+        for i, n in enumerate(sizes):
             chunk = mx.array([ids[done:done + n]])
             done += n
             with prefill_cache(cache):
@@ -165,10 +166,14 @@ def main() -> int:
                 else:
                     logits, h = ad.forward_taps(chunk, cache)
                     context.append(h)
-            mx.eval(logits, context)
+            if i == len(sizes) - 1:
+                first_mx = greedy(logits[0, -1])
+                mx.eval(first_mx, context)
+            else:
+                mx.eval(logits, context)
         if pre < budget:
             resize_pools(pools, budget)
-        first = int(greedy(logits[0, -1]).item())
+        first = int(first_mx.item())
 
         eos = set(tokenizer.eos_token_ids or ())
         detok = tokenizer.detokenizer

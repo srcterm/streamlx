@@ -538,9 +538,10 @@ def _pipelined(dec, kwargs: dict):
         with prefill_cache(cache):
             logits, rows = ad.forward_taps(mx.array([prompt[done:]]),
                                            cache)
-        mx.eval(logits, rows, [c.state for c in cache])
+        tok_mx = greedy(logits[0, -1])
+        mx.eval(tok_mx, rows, [c.state for c in cache])
         cb(len(prompt), len(prompt))
-        token = first = int(greedy(logits[0, -1]).item())
+        token = first = int(tok_mx.item())
         dec.cache = ad.views(cache)
         prompt_tps = len(prompt) / (time.perf_counter() - tic)
         tic = time.perf_counter()

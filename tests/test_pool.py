@@ -475,5 +475,41 @@ class ExpertSweep(unittest.TestCase):
             self.assertEqual(StreamingSwitchGLU(pools[0]).sweep_batch, 1)
 
 
+class Keepalive(unittest.TestCase):
+    def test_event_wait_first_and_all(self):
+        import threading
+        import time
+        from concurrent.futures import Future
+        from streamlx.pool import _GpuKeepalive
+
+        ka = _GpuKeepalive()
+        # Already-done and empty return immediately
+        ka.wait([], first=True)
+        ka.wait([], first=False)
+        f_done = Future()
+        f_done.set_result(1)
+        ka.wait([f_done], first=True)
+        ka.wait([f_done, f_done], first=False)
+
+        # first=True wakes on first completion (including duplicate futures)
+        f1, f2 = Future(), Future()
+
+        def finish():
+            time.sleep(0.005)
+            f1.set_result(1)
+            time.sleep(0.005)
+            f2.set_result(2)
+
+        th = threading.Thread(target=finish)
+        th.start()
+        try:
+            ka.wait([f1, f1, f2], first=True)
+            self.assertTrue(f1.done())
+            ka.wait([f1, f2, f2], first=False)
+            self.assertTrue(f2.done())
+        finally:
+            th.join()
+
+
 if __name__ == "__main__":
     unittest.main()

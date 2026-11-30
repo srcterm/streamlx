@@ -690,11 +690,11 @@ class PipelinedDecoder:
             if s.st is not None:
                 self._finish(s)
             if s.l == n:
-                s.l = n + 1                  # through the stack: its logits
-                s.out = self.ad.logits(s.h)  # run while the others finish
-                mx.async_eval(s.out)
+                s.l = n + 1                  # through the stack: its token
+                s.out = greedy(self.ad.logits(s.h)[0, -1])
+                mx.async_eval(s.out)         # run while the others finish
                 continue
-            if K > 1:
+            if K > 1 and s.i > 0:
                 t0 = time.perf_counter()
                 snaps[s.l][s.i] = self._snap(self.cache[s.l])
                 self.t_snap += time.perf_counter() - t0
@@ -707,7 +707,7 @@ class PipelinedDecoder:
         for s in streams:                    # the layers the logits ran last
             self._settle(s)
         self._note_reads(K)
-        outs =[int(greedy(s.out[0, -1]).item()) for s in streams]
+        outs = [int(s.out.item()) for s in streams]
         dh = getattr(self.ad, "draft_hidden", None)
         return outs, [dh(s.h, s.pos) if dh else s.h for s in streams], snaps
 
@@ -727,9 +727,10 @@ class PipelinedDecoder:
         token, logits, hidden)."""
         t0 = time.perf_counter()
         logits, hidden = self.plain_fn(tok, self.cache)
-        mx.eval(logits)
+        nxt = greedy(logits[0, -1])
+        mx.eval(nxt, logits)
         self._plain_done(time.perf_counter() - t0)
-        return int(greedy(logits[0, -1]).item()), logits, hidden
+        return int(nxt.item()), logits, hidden
 
     def _plain_queue(self, tok):
         """A plain step on `tok` (an id, or the step before's token still
