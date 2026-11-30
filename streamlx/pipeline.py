@@ -394,7 +394,7 @@ class PipelinedDecoder:
         l = s.l
         pool = self.pools.get(l)
         if pool is not None:
-            pool.router_x = None          # (left by an earlier call)
+            pool.router_x = pool.router_y = None   # (left by an earlier call)
         s.st = self.ad.begin(l, s.h, s.ids, s.ctx, self.cache, s.pos)
         s.lg = None if pool is None else pool.router_logits()
         mx.async_eval(s.st.inds, *([] if s.lg is None else [s.lg]))

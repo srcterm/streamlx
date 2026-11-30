@@ -330,12 +330,16 @@ class StreamingSwitchMLP:
         self.SENTINEL = np.uint32(0xFFFFFFFF)
         self.slot_table = np.full(self.n_experts, self.SENTINEL,
                                   dtype=np.uint32)
+        self._slot_ver = 0
         # x -> the block's router logits (set at wrap time, None when the
         # router was not found): what rank() is given for a decode token
         self.router = None
-        # the router's input at its last one-token call while the pool
-        # ranks, reported by the router itself (saw), taken by router_logits
+        # True when _tap_router captures Linear router outputs directly in saw()
+        self._tap_y = False
+        # the router's input (or captured logits for Linear gates) at its last
+        # one-token call while the pool ranks, taken once by router_logits()
         self.router_x = None
+        self.router_y = None
         # rank(): each expert's worth from its router's logits (None until a
         # decode call ranks); over the first calls, how often the logits'
         # top-k was the routed set: too seldom and they are not this layer's
@@ -378,6 +382,7 @@ class StreamingSwitchMLP:
             self.evictions += 1
         self.id2slot[e] = slot
         self.slot_table[e] = slot
+        self._slot_ver += 1
         return slot
 
     def rank(self, logits: np.ndarray, routed) -> None:
@@ -421,19 +426,28 @@ class StreamingSwitchMLP:
                 and (RANK_EVICT == "rank" or RANK_EVICT == "auto"
                      and self.fetch_avg >= RANK_MIN_FETCH_S))
 
-    def saw(self, x) -> None:
+    def saw(self, x, y=None) -> None:
         """The router was called on x (reported by the router itself, see
-        integrate._tap_router): a one-token input is kept while the pool
+        integrate._tap_router): a one-token call is kept while the pool
         ranks, for router_logits(), whoever called the router (the block,
         the fused visit, a pipeline adapter) and whatever the experts are
-        given."""
-        self.router_x = (x if x.size == x.shape[-1] and self.ranking()
-                         else None)
+        given. For Linear routers (_tap_y), the output logits `y` are kept
+        directly to avoid a redundant router matmul."""
+        if x.size == x.shape[-1] and self.ranking():
+            if y is not None and self._tap_y:
+                self.router_x, self.router_y = None, y
+            else:
+                self.router_x, self.router_y = x, None
+        else:
+            self.router_x = self.router_y = None
 
     def router_logits(self):
         """The router's logits (lazy, float32) for its last one-token input,
         or None; an input is taken once."""
-        x, self.router_x = self.router_x, None
+        x, y = self.router_x, self.router_y
+        self.router_x = self.router_y = None
+        if y is not None:
+            return y.astype(mx.float32)
         return None if x is None else self.router(x).astype(mx.float32)
 
     def note_reads(self, seconds: float, tokens: int = 1) -> None:
@@ -456,6 +470,7 @@ class StreamingSwitchMLP:
             self.free.append(self.id2slot.pop(e))
             self.slot_table[e] = self.SENTINEL
             self.evictions += 1
+        self._slot_ver += 1
         return n
 
     def ensure(self, ids: list[int], wait=None, routed=None) -> list[int]:
@@ -510,6 +525,7 @@ class StreamingSwitchMLP:
             if slot is not None:
                 self.slot_table[e] = self.SENTINEL
                 self.free.append(slot)
+                self._slot_ver += 1
 
     def _fill_requests(self, pairs: list[tuple[int, int]],
                        target: dict) -> list:
@@ -683,6 +699,7 @@ class StreamingSwitchMLP:
                     mx.eval(a)
                     self.pool[proj][part] = a
             self.free = free
+            self._slot_ver += 1
         else:
             for proj in self.projs:
                 for part in self.parts:
