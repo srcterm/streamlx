@@ -87,10 +87,12 @@ def _read_slab(reader: ExpertReader, reqs: list, slab: dict) -> dict:
     return slab
 
 
-def _submit_slab(pool: StreamingSwitchMLP, ids: list[int]):
-    """Allocate an evaluated [len(ids), ...] slab on CPU stream and submit its
-    direct read_into task to the prefill read queue."""
-    slab = pool.alloc_slab(len(ids))
+def _submit_slab(pool: StreamingSwitchMLP, ids: list[int],
+                 slab: dict | None = None):
+    """Fill an evaluated [len(ids), ...] slab (reused or newly allocated on
+    the CPU stream) via direct read_into on the prefill read queue."""
+    if slab is None:
+        slab = pool.alloc_slab(len(ids))
     reqs = pool.slab_requests(ids, slab)
     return _pf_ex().submit(_read_slab, pool.reader, reqs, slab)
 
@@ -469,13 +471,27 @@ class StreamingSwitchGLU(nn.Module):
                        for i0 in range(0, len(need_ids), self.sweep_batch)]
         cap = max(self.sweep_batch, _NEXT_BYTES // pool.expert_bytes)
         own, sub, ahead = {}, 0, sum(len(ids) for ids, _ in early_batches)
+        free_slabs: list[dict] = []
+        inflight: list[tuple] = []
+
+        def drain(limit: int) -> None:
+            """Keep at most `limit` slab batches in flight on the GPU so slabs
+            recycle instead of piling up in RAM when the SSD outruns the GPU."""
+            while len(inflight) > limit:
+                y_done, s_done, n_rows = inflight.pop(0)
+                mx.eval(y_done)
+                if n_rows == self.sweep_batch:
+                    free_slabs.append(s_done)
 
         def queue(upto):   # this layer's missing batches, then the next one's
             nonlocal sub, ahead
             while sub < len(own_batches) and (
                     sub <= upto or ahead + len(own_batches[sub]) <= cap):
                 ids = own_batches[sub]
-                own[sub] = _submit_slab(pool, ids)
+                reused = (free_slabs.pop()
+                          if len(ids) == self.sweep_batch and free_slabs
+                          else None)
+                own[sub] = _submit_slab(pool, ids, reused)
                 ahead += len(ids)
                 sub += 1
             if sub == len(own_batches):
@@ -546,6 +562,8 @@ class StreamingSwitchGLU(nn.Module):
             rows_used = [(ri, e, e2ui[e]) for ri, e in enumerate(ids)
                          if e in miss_set]
             if not rows_used:
+                if len(ids) == self.sweep_batch:
+                    free_slabs.append(slab)
                 return
             pool.sweep_experts += len(rows_used)
             uis = [ui for _, _, ui in rows_used]
@@ -557,12 +575,14 @@ class StreamingSwitchGLU(nn.Module):
             eb = np.repeat(
                 np.array([e for _, e, _ in rows_used], dtype=np.uint32),
                 counts[uis])
-            outs.append(run_batch(slab, len(ids), sel, inds, eb))
+            y_b = run_batch(slab, len(ids), sel, inds, eb)
+            outs.append(y_b)
             sel_parts.append(sel)
             if warm_ids:
                 for ri, e, _ in rows_used:
                     if e in warm_ids:      # into a free slot
                         pool.adopt_row(e, slab, ri)
+            inflight.append((y_b, slab, len(ids)))
 
         for ids, fut in early_batches:
             t0 = time.perf_counter()
@@ -572,6 +592,7 @@ class StreamingSwitchGLU(nn.Module):
             queue(0)
             consume_slab(ids, slab)
             del slab
+            drain(2)
 
         for bi, ids in enumerate(own_batches):
             t0 = time.perf_counter()
@@ -581,6 +602,10 @@ class StreamingSwitchGLU(nn.Module):
             queue(bi + 1)
             consume_slab(ids, slab)
             del slab
+            drain(2)
+
+        drain(0)
+        free_slabs.clear()
 
         if warm_ids:
             for i in np.argsort(counts, kind="stable"):  # ascending count
