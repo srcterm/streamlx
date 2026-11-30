@@ -198,6 +198,10 @@ def keepalive_wait(futures, first: bool = False) -> None:
     ka.wait(futures, first)
 
 
+_DTYPE = {"U32": mx.uint32, "BF16": mx.bfloat16, "F16": mx.float16,
+          "F32": mx.float32, "U8": mx.uint8, "U16": mx.uint16}
+
+
 def _storage(arr: mx.array) -> memoryview:
     """The array's own memory as writable bytes (MLX exports an evaluated
     array's buffer, and the GPU reads what is written there). Hold it only
@@ -312,14 +316,10 @@ class StreamingSwitchMLP:
         # the caller already synced it (None: the switch syncs as usual)
         self.call_hint = None
 
-        def alloc(loc):
-            dt = {"U32": mx.uint32, "BF16": mx.bfloat16,
-                  "F16": mx.float16, "F32": mx.float32,
-                  "U8": mx.uint8, "U16": mx.uint16}[loc.dtype]
-            return mx.zeros((n_slots,) + loc.shape[1:], dtype=dt)
-
-        self.pool = {p: {part: alloc(self.triples_loc[p][part])
-                         for part in self.parts} for p in projs}
+        self.pool = {p: {part: mx.zeros(
+            (n_slots,) + self.triples_loc[p][part].shape[1:],
+            dtype=_DTYPE[self.triples_loc[p][part].dtype])
+            for part in self.parts} for p in projs}
         # expert -> slot, the least recently used first (the next to go)
         self.id2slot: OrderedDict[int, int] = OrderedDict()
         self.free = list(range(n_slots))
@@ -509,27 +509,49 @@ class StreamingSwitchMLP:
                 self.slot_table[e] = self.SENTINEL
                 self.free.append(slot)
 
-    def slot_requests(self, ids: list[int]) -> list:
-        """reader.read_into's requests for experts that have their slots:
-        each of their ranges, into its slot's memory. A part with one value
-        an expert (nvfp4's global_scale) is copied from RAM here."""
+    def _fill_requests(self, pairs: list[tuple[int, int]],
+                       target: dict) -> list:
+        """reader.read_into's requests writing each (expert, row) into
+        `target`; 1D per-expert vectors (nvfp4's global_scale) copy from RAM."""
         reqs = []
         for proj in self.projs:
             for part in self.parts:
                 loc, mem = (self.triples_loc[proj][part],
-                            _storage(self.pool[proj][part]))
+                            _storage(target[proj][part]))
                 n = loc.row_stride
                 if len(loc.shape) == 1:
                     vec = memoryview(self.reader._vector(loc)).cast("B")
-                    for e in ids:
-                        s = self.id2slot[e] * n
+                    for e, row in pairs:
+                        s = row * n
                         mem[s:s + n] = vec[e * n:(e + 1) * n]
                     continue
-                for e in ids:
+                for e, row in pairs:
                     path, off, n = loc.expert_range(e)
-                    s = self.id2slot[e] * n
+                    s = row * n
                     reqs.append((path, off, n, mem[s:s + n]))
         return reqs
+
+    def slot_requests(self, ids: list[int]) -> list:
+        """reader.read_into's requests for experts that have their slots:
+        each of their ranges, into its slot's memory. A part with one value
+        an expert (nvfp4's global_scale) is copied from RAM here."""
+        return self._fill_requests([(e, self.id2slot[e]) for e in ids],
+                                   self.pool)
+
+    def alloc_slab(self, n: int) -> dict:
+        """An evaluated [n, ...] contiguous slab matching the pool's tensors,
+        allocated on the CPU stream so it never stalls in-flight GPU work."""
+        slab = {p: {part: mx.zeros(
+            (n,) + self.triples_loc[p][part].shape[1:],
+            dtype=_DTYPE[self.triples_loc[p][part].dtype],
+            stream=mx.cpu)
+            for part in self.parts} for p in self.projs}
+        mx.eval([t for proj in slab.values() for t in proj.values()])
+        return slab
+
+    def slab_requests(self, ids: list[int], slab: dict) -> list:
+        """reader.read_into's requests writing ids[i] into row i of `slab`."""
+        return self._fill_requests([(e, i) for i, e in enumerate(ids)], slab)
 
     def resident(self, e: int) -> bool:
         return e in self.id2slot
@@ -639,6 +661,21 @@ class StreamingSwitchMLP:
                 src = memoryview(arrays[(e, proj, part)]).cast("B")
                 s = slot * len(src)
                 _storage(self.pool[proj][part])[s:s + len(src)] = src
+
+    def adopt_row(self, e: int, slab: dict, row: int) -> None:
+        """Place expert e from row `row` of a contiguous mini-slab into a pool
+        slot without IO (prefill sweep warming)."""
+        if e in self.id2slot:
+            self.id2slot.move_to_end(e)
+            slot = self.id2slot[e]
+        else:
+            slot = self._take_slot_for(e)
+        self.adopted += 1
+        for proj in self.projs:
+            for part in self.parts:
+                n = self.triples_loc[proj][part].row_stride
+                src = _storage(slab[proj][part])[row * n:(row + 1) * n]
+                _storage(self.pool[proj][part])[slot * n:(slot + 1) * n] = src
 
     def reset_stats(self) -> None:
         self.hits = self.misses = self.evictions = 0

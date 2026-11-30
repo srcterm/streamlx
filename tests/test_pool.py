@@ -236,5 +236,44 @@ class ReadIntoCoalesce(unittest.TestCase):
             ck.close()
 
 
+class ExpertSweep(unittest.TestCase):
+    """Prefill sweep through direct-from-pool resident batches and contiguous
+    mini-slabs: bitwise identical to stock across cold, partial, and full
+    pools, under both per-row and sorted gather kernels."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ck = toy.Checkpoint()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ck.close()
+
+    def test_cold_partial_full_bit_exact(self):
+        # 16 tokens: per-row kernel (64 < 4*32); 64 tokens: sorted kernel (256 >= 4*32)
+        for length in (16, 64):
+            prompt = toy.prompt(length)
+            want = self.ck.ref(mx.array([prompt]),
+                               cache=make_prompt_cache(self.ck.ref))
+            mx.eval(want)
+            for slots, prefill_ids in ((8, []), (12, [0, 3, 7]),
+                                       (12, list(range(12)))):
+                with self.subTest(length=length, slots=slots,
+                                  pre=len(prefill_ids)):
+                    m, pools = self.ck.streaming(slots)
+                    if prefill_ids:
+                        for p in pools.values():
+                            p.ensure(prefill_ids)
+                    got = m(mx.array([prompt]), cache=make_prompt_cache(m))
+                    mx.eval(got)
+                    self.assertTrue(mx.array_equal(got, want))
+                    self.assertEqual(toy.wrong_slots(self.ck.ref, pools), [])
+                    self.assertGreater(
+                        sum(p.sweep_experts for p in pools.values()), 0)
+                    if prefill_ids:
+                        self.assertGreater(
+                            sum(p.sweep_resident for p in pools.values()), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

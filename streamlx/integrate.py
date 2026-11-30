@@ -78,6 +78,23 @@ def prefill_cache(cache):
         _PREFILL["cache"], _PREFILL["done"] = prev
 
 
+def _read_slab(reader: ExpertReader, reqs: list, slab: dict) -> dict:
+    """Fill a preallocated mini-slab via coalesced preadv and release views."""
+    try:
+        reader.read_into(reqs, merge_gap=reader.merge_gap)
+    finally:
+        reqs.clear()
+    return slab
+
+
+def _submit_slab(pool: StreamingSwitchMLP, ids: list[int]):
+    """Allocate an evaluated [len(ids), ...] slab on CPU stream and submit its
+    direct read_into task to the prefill read queue."""
+    slab = pool.alloc_slab(len(ids))
+    reqs = pool.slab_requests(ids, slab)
+    return _pf_ex().submit(_read_slab, pool.reader, reqs, slab)
+
+
 def _stock_sorted(n_routes: int, n_experts: int) -> bool:
     """Whether the stock module's call runs gather_qmm's sorted matmul
     kernel: SwitchGLU sorts its routes from 64 on, and gather_qmm takes the
@@ -353,78 +370,60 @@ class StreamingSwitchGLU(nn.Module):
                 else np.arange(p.n_experts))
         self._todo = sorted([int(e) for e in rank
                              if not p.resident(int(e))][:n_read])
-        nxt._early = {}
+        nxt._early = []
 
     def _read_next_layer(self, ahead: int) -> None:
         """Queue the next layer's reads that fit under _NEXT_BYTES with this
-        sweep's `ahead` experts still to use. One batch per task (data-only
-        arrays; their dtype views, which are ops, are made on the compute
-        thread)."""
+        sweep's `ahead` experts still to use. Each batch fills its contiguous
+        mini-slab directly via read_into."""
         if not self._todo:
             return
         nxt = self._next
         p, bs, early = nxt.pool, nxt.sweep_batch, nxt._early
-        room = (max(bs, _NEXT_BYTES // p.expert_bytes) - len(early)
+        queued = sum(len(ids) for ids, _ in early)
+        room = (max(bs, _NEXT_BYTES // p.expert_bytes) - queued
                 - ahead * self.pool.expert_bytes // p.expert_bytes)
         while self._todo and min(bs, len(self._todo)) <= room:
             ids, self._todo = self._todo[:bs], self._todo[bs:]
-            fut = _pf_ex().submit(p.reader.read_experts_arrays, p.triples_loc,
-                                  ids)
-            early.update(dict.fromkeys(ids, fut))
+            early.append((ids, _submit_slab(p, ids)))
             p.next_layer_reads += len(ids)
             room -= len(ids)
 
-    def _take_early(self, routed: set) -> dict:
-        """The previous layer's reads for this call: those under way or done,
-        of experts it routes. The ones not started are cancelled (the call
-        now knows what it routes and reads exactly that)."""
+    def _take_early(self, routed: set) -> list:
+        """The previous layer's reads for this call: (ids, fut) batches
+        already under way or done that hold at least one expert in `routed`.
+        Unstarted batches are cancelled (the call now knows what it routes)."""
         early, self._early = self._early, None
         if not early:
-            return {}
-        keep = {e: f for e, f in early.items()
-                if not f.cancel() and e in routed}
-        self.pool.next_layer_used += len(keep)
+            return []
+        keep = []
+        for ids, fut in early:
+            if fut.cancel():
+                continue
+            used = sum(e in routed for e in ids)
+            if used:
+                self.pool.next_layer_used += used
+                keep.append((ids, fut))
         return keep
 
     def _expert_sweep(self, x: mx.array, idx: np.ndarray,
                       w=None) -> mx.array:
         """Expert-major prefill: read each routed expert once, in id order.
 
-        A chunk whose expert union exceeds the pool, run in token slices that
-        fit it, re-reads evicted experts (measured 2.7x on Laguna) at
-        scattered-read bandwidth. Here (position, pick) pairs are grouped by
-        expert instead:
-        experts stream through throwaway mini-pools in ascending id order
-        (adjacent rows coalesce into long sequential spans), each read exactly
-        once per chunk. Experts the pool holds are not read: their rows are
-        copies of their slots, taken before any adoption below can move one.
+        Resident experts run directly from the pool in one batch while the
+        first missing batch is read from SSD (no pool copy, no stack). Missing
+        experts stream straight into preallocated contiguous mini-slabs via
+        coalesced scatter-gather preadv (zero intermediate bytes/arrays and
+        no mx.stack). Bitwise-exact vs the stock module: every output row
+        depends only on its own x row and its own expert, and sparse batches
+        are padded when stock runs the sorted gather kernel (_stock_sorted).
 
-        Bitwise-exact vs the stock module: where stock's call runs the
-        sorted matmul kernel (_stock_sorted), each batch here is a run of
-        experts on that kernel (padded when too sparse for it), else every
-        row is a matrix-vector product as in stock; either way every output
-        row depends only on its own x row and its own expert, so splitting
-        the experts into batches is a permutation of independent
-        computations (same basis as _overlapped).
-
-        Batches dispatch with async_eval so the GPU computes batch i while
-        batch i+1 is read; mini-pool buffers are immutable so no per-slice
-        eval barrier is needed. One eval at the end materializes the layer
-        output and frees the mini-pools before the next layer runs.
-
-        Reads run ahead of the compute on the shared read queue, at most
-        _NEXT_BYTES of experts queued and not yet used: the sweep's batches
-        in id order, then the experts the next layer is likely to route
-        (_plan_next_layer), so the drive keeps reading through this layer's
-        tail and the next one's attention; that sweep takes the ones it
-        routes. sweep_fetch_s counts only time blocked on IO.
-
-        The chunk's most-routed experts are adopted into the pool's free
-        slots as their batch streams by (no extra IO), most-frequent
-        most-recently-used; the experts the pool holds stay as decoding left
-        them, since decode after the prefill routes more like the decode
-        before it than like the prompt (filling the whole pool from the
-        chunk made that decode miss a third more).
+        Batches dispatch with async_eval so GPU compute overlaps SSD reads.
+        Reads run ahead of compute under _NEXT_BYTES: this sweep's missing
+        batches in id order, then the next layer's likely misses. The chunk's
+        most-routed missing experts are adopted into the pool's free slots
+        (never overwriting resident slots). One eval at the end materializes
+        the layer output and frees the mini-slabs before the next layer runs.
         """
         pool = self.pool
         b, t, k = idx.shape
@@ -438,133 +437,165 @@ class StreamingSwitchGLU(nn.Module):
         sorted_e = flat[order]
         uniq, starts = np.unique(sorted_e, return_index=True)
         bounds = np.append(starts, sorted_e.size)
-
         counts = bounds[1:] - bounds[:-1]
+        uniq_list = uniq.tolist()
+        e2ui = {int(e): ui for ui, e in enumerate(uniq_list)}
+
         if self._hist is None:
             self._hist = np.zeros(pool.n_experts, np.float32)
         self._hist *= 0.5
         self._hist[uniq] += counts
+
         # the chunk's most-routed experts the pool does not hold, as many as
-        # it has free slots
+        # it has free slots (adopt_row only writes into free slots)
         room = pool.n_slots - len(pool.id2slot)
         top = [i for i in np.argsort(counts, kind="stable")[::-1].tolist()
-               if not pool.resident(int(uniq[i]))][:max(0, room)]
-        warm_ids = {int(uniq[i]) for i in top}
-        # the routed experts the pool holds: copies of their slots (a gather
-        # into new buffers, no view of a slab the adoptions below write into)
-        resident = {int(e): pool.id2slot[int(e)] for e in uniq
-                    if pool.resident(int(e))}
-        taken, res_pos = None, {}
-        if resident:
-            res_pos = {e: j for j, e in enumerate(resident)}
-            sl = mx.array(list(resident.values()), dtype=mx.uint32)
-            taken = {p: {q: mx.take(pool.pool[p][q], sl, axis=0)
-                         for q in pool.parts} for p in pool.projs}
-            mx.eval(*(taken[p][q] for p in pool.projs for q in pool.parts))
-            pool.sweep_resident += len(resident)
+               if not pool.resident(int(uniq_list[i]))][:max(0, room)]
+        warm_ids = {int(uniq_list[i]) for i in top}
 
-        batches = [[int(e) for e in uniq[i0:i0 + self.sweep_batch]]
-                   for i0 in range(0, len(uniq), self.sweep_batch)]
-        early = self._take_early(set(uniq.tolist()))
-        self._plan_next_layer(len(uniq), len(uniq) - len(resident))
-        # what the previous layer did not start nor the pool has
-        need = [[e for e in ids if e not in early and e not in resident]
-                for ids in batches]
+        res_uis = [ui for ui, e in enumerate(uniq_list) if pool.resident(e)]
+        pool.sweep_resident += len(res_uis)
+        res_set = {int(uniq_list[ui]) for ui in res_uis}
+        miss_set = set(e2ui) - res_set
+
+        early_batches = self._take_early(miss_set)
+        early_ids = {e for ids, _ in early_batches
+                     for e in ids if e in miss_set}
+        self._plan_next_layer(len(uniq), len(miss_set))
+
+        need_ids = [int(e) for e in uniq_list
+                    if e in miss_set and e not in early_ids]
+        own_batches = [need_ids[i0:i0 + self.sweep_batch]
+                       for i0 in range(0, len(need_ids), self.sweep_batch)]
         cap = max(self.sweep_batch, _NEXT_BYTES // pool.expert_bytes)
-        own, sub, ahead = {}, 0, len(early)   # ahead: queued, not yet used
+        own, sub, ahead = {}, 0, sum(len(ids) for ids, _ in early_batches)
 
-        def queue(upto):   # this layer's reads in order, then the next one's
+        def queue(upto):   # this layer's missing batches, then the next one's
             nonlocal sub, ahead
-            while sub < len(batches) and (
-                    sub <= upto or ahead + len(need[sub]) <= cap):
-                if need[sub]:
-                    own[sub] = _pf_ex().submit(
-                        pool.reader.read_experts_arrays, pool.triples_loc,
-                        need[sub])
-                    ahead += len(need[sub])
+            while sub < len(own_batches) and (
+                    sub <= upto or ahead + len(own_batches[sub]) <= cap):
+                ids = own_batches[sub]
+                own[sub] = _submit_slab(pool, ids)
+                ahead += len(ids)
                 sub += 1
-            if sub == len(batches):
+            if sub == len(own_batches):
                 self._read_next_layer(ahead)
 
-        queue(0)
-        outs = []
-        for bi, ids in enumerate(batches):
-            t0 = time.perf_counter()
-            raw = {}
-            # what `ahead` stops counting below is let go: a read leaves
-            # `early` with the last expert it holds for this call and hands
-            # over each batch's arrays as that batch takes them
-            reads = [early.pop(e) for e in ids if e in early]
-            if bi in own:
-                reads.append(own.pop(bi))
-            for f in dict.fromkeys(reads):
-                arrays = f.result()
-                for key in [key for key in arrays if key[0] in ids]:
-                    raw[key] = arrays.pop(key)
-            pool.sweep_fetch_s += time.perf_counter() - t0   # blocked wait
-            # built on the reading threads; the dtype views (ops) here
-            got = [e for e in ids if e not in resident]
-            ahead -= len(got)
-            queue(bi + 1)
-            rows = pool.reader.experts_from_arrays(pool.triples_loc, got, raw)
-            for e in ids:
-                if e in resident:
-                    rows[e] = {p: {q: taken[p][q][res_pos[e]]
-                                   for q in pool.parts} for p in pool.projs}
-            pool.sweep_experts += len(got)
-            mini = {p: {q: mx.stack([rows[e][p][q] for e in ids])
-                        for q in pool.parts} for p in pool.projs}
-            i0 = bi * self.sweep_batch
-            i1 = min(i0 + self.sweep_batch, len(uniq))
-            sel = order[bounds[i0]:bounds[i1]]
-            slot = np.searchsorted(uniq[i0:i1],
-                                   sorted_e[bounds[i0]:bounds[i1]])
+        def run_batch(slab, slab_rows: int, sel: np.ndarray,
+                      inds: np.ndarray, eb: np.ndarray):
             xb = mx.take(x_rows, mx.array(row_of_pair[sel]), axis=0)
-            inds = slot.astype(np.uint32)
-            eb = sorted_e[bounds[i0]:bounds[i1]].astype(np.uint32)
             wb = _pick(w, sel, flat_shape=True)
             if srt:
                 # a batch too sparse for the sorted kernel gets zero rows on
-                # its last expert (outputs dropped), so it runs stock's kernel
-                pad = max(16, 4 * len(ids)) - len(inds)
+                # its last slot (outputs dropped), so it runs stock's kernel
+                pad = max(16, 4 * slab_rows) - len(inds)
                 if pad > 0:
                     xb = mx.concatenate(
                         [xb, mx.zeros((pad, xb.shape[-1]), xb.dtype)])
-                    inds = np.append(inds, np.full(pad, len(ids) - 1,
-                                                   np.uint32))
-                    eb = np.append(eb, np.full(pad, ids[-1], np.uint32))
+                    inds = np.append(inds, np.full(pad, inds[-1], np.uint32))
+                    eb = np.append(eb, np.full(pad, eb[-1], np.uint32))
                     if wb is not None:
                         wb = mx.concatenate([wb, mx.zeros((pad,), wb.dtype)])
-                y = switch_forward(xb, mx.array(inds), mini, pool.qparams,
+                y = switch_forward(xb, mx.array(inds), slab, pool.qparams,
                                    pool.act, escales=self._esc(mx.array(eb)),
                                    sorted_indices=True, weights=wb)  # [Nb, D]
                 if pad > 0:
                     y = y[:-pad]
             else:
                 y = switch_forward(xb[None], mx.array(inds)[None, :, None],
-                                   mini, pool.qparams, pool.act,
+                                   slab, pool.qparams, pool.act,
                                    escales=self._esc(
                                        mx.array(eb)[None, :, None]),
                                    weights=None if wb is None
                                    else wb[None, :, None])[0, :, 0]
             mx.async_eval(y)       # GPU busy while the next batch is read
-            outs.append(y)
-            for e in ids:
-                if e in warm_ids:          # into a free slot
-                    pool.adopt(e, raw)
+            return y
+
+        # Start SSD reads before resident compute so batch 0 overlaps GPU work
+        queue(0)
+        outs, sel_parts = [], []
+        if res_uis:
+            res_uis.sort(key=lambda ui: pool.id2slot[int(uniq_list[ui])])
+            res_sel = np.concatenate([order[bounds[ui]:bounds[ui + 1]]
+                                      for ui in res_uis])
+            res_slots = np.repeat(
+                np.array([pool.id2slot[int(uniq_list[ui])] for ui in res_uis],
+                         dtype=np.uint32),
+                counts[res_uis])
+            res_eb = np.repeat(uniq[res_uis].astype(np.uint32),
+                               counts[res_uis])
+            if (srt and max(16, 4 * pool.n_slots) - len(res_slots)
+                    > max(64, len(res_slots))):
+                # very sparse resident occupancy under sorted kernel: gather
+                # only those few slots so padding stays small
+                sl = mx.array(
+                    [pool.id2slot[int(uniq_list[ui])] for ui in res_uis],
+                    dtype=mx.uint32)
+                res_slab = {p: {q: mx.take(pool.pool[p][q], sl, axis=0)
+                                for q in pool.parts} for p in pool.projs}
+                res_inds = np.repeat(
+                    np.arange(len(res_uis), dtype=np.uint32), counts[res_uis])
+                outs.append(run_batch(res_slab, len(res_uis), res_sel,
+                                      res_inds, res_eb))
+            else:
+                outs.append(run_batch(pool.pool, pool.n_slots, res_sel,
+                                      res_slots, res_eb))
+            sel_parts.append(res_sel)
+
+        def consume_slab(ids: list[int], slab: dict) -> None:
+            rows_used = [(ri, e, e2ui[e]) for ri, e in enumerate(ids)
+                         if e in miss_set]
+            if not rows_used:
+                return
+            pool.sweep_experts += len(rows_used)
+            uis = [ui for _, _, ui in rows_used]
+            sel = np.concatenate([order[bounds[ui]:bounds[ui + 1]]
+                                  for ui in uis])
+            inds = np.repeat(
+                np.array([ri for ri, _, _ in rows_used], dtype=np.uint32),
+                counts[uis])
+            eb = np.repeat(
+                np.array([e for _, e, _ in rows_used], dtype=np.uint32),
+                counts[uis])
+            outs.append(run_batch(slab, len(ids), sel, inds, eb))
+            sel_parts.append(sel)
+            if warm_ids:
+                for ri, e, _ in rows_used:
+                    if e in warm_ids:      # into a free slot
+                        pool.adopt_row(e, slab, ri)
+
+        for ids, fut in early_batches:
+            t0 = time.perf_counter()
+            slab = fut.result()
+            pool.sweep_fetch_s += time.perf_counter() - t0
+            ahead -= len(ids)
+            queue(0)
+            consume_slab(ids, slab)
+            del slab
+
+        for bi, ids in enumerate(own_batches):
+            t0 = time.perf_counter()
+            slab = own.pop(bi).result()
+            pool.sweep_fetch_s += time.perf_counter() - t0
+            ahead -= len(ids)
+            queue(bi + 1)
+            consume_slab(ids, slab)
+            del slab
+
         if warm_ids:
             for i in np.argsort(counts, kind="stable"):  # ascending count
-                e = int(uniq[i])
+                e = int(uniq_list[i])
                 if e in warm_ids and e in pool.id2slot:
                     pool.id2slot.move_to_end(e)          # most-frequent = MRU
-        del taken
-        y = mx.concatenate(outs, axis=0)           # rows in sorted-pair order
-        inv = np.empty_like(order)
-        inv[order] = np.arange(order.size)
-        y = mx.take(y, mx.array(inv.astype(np.uint32)), axis=0)
+        y = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
+        all_sel = (sel_parts[0] if len(sel_parts) == 1
+                   else np.concatenate(sel_parts))
+        inv = np.empty(all_sel.size, dtype=np.uint32)
+        inv[all_sel] = np.arange(all_sel.size, dtype=np.uint32)
+        y = mx.take(y, mx.array(inv), axis=0)
         y = y.reshape(b, t, k, -1)
         # One eval materializes the layer output, freeing this layer's
-        # mini-pools before the next layer runs.
+        # mini-slabs before the next layer runs.
         mx.eval(y)
         return y
 
