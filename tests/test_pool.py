@@ -178,5 +178,63 @@ class WholeModel(unittest.TestCase):
         self.assertTrue(all(p.n_slots < p.n_experts for p in pools.values()))
         self.assertFalse(all_held(pools))
 
+
+class ReadIntoCoalesce(unittest.TestCase):
+    """read_into coalesces contiguous and near-contiguous ranges into
+    scatter-gather preadv calls without corrupting destination buffers."""
+
+    def test_contiguous_and_gap_merge(self):
+        import tempfile
+        from streamlx.reader import ExpertReader
+
+        data = bytes((i * 131 + 7) & 0xFF for i in range(256 * 1024))
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            reader = ExpertReader(index=None, workers=4, merge_gap=4096)
+            try:
+                # default merge_gap=0: only contiguous ranges merge (0 waste)
+                ranges = [(0, 1000), (1000, 1500), (4000, 1000), (20000, 1000)]
+                bufs = [bytearray(n) for _, n in ranges]
+                reqs = [(path, off, n, memoryview(b))
+                        for (off, n), b in zip(ranges, bufs)]
+                reader.read_into(reqs)
+                self.assertEqual(reader.reads, 3)
+                self.assertEqual(reader.bytes_read, 4500)
+                for (off, n), b in zip(ranges, bufs):
+                    self.assertEqual(bytes(b), data[off:off + n])
+
+                # merge_gap=4096: also coalesces the 1500-byte gap via scratch
+                reader.reset_stats()
+                bufs2 = [bytearray(n) for _, n in ranges]
+                reqs2 = [(path, off, n, memoryview(b))
+                         for (off, n), b in zip(ranges, bufs2)]
+                reader.read_into(reqs2, merge_gap=4096)
+                self.assertEqual(reader.reads, 2)
+                self.assertEqual(reader.bytes_read, 5000 + 1000)
+                for (off, n), b in zip(ranges, bufs2):
+                    self.assertEqual(bytes(b), data[off:off + n])
+            finally:
+                reader.close()
+        finally:
+            os.unlink(path)
+
+    def test_fill_coalesces_syscalls(self):
+        ck = toy.Checkpoint()
+        try:
+            _, pools = ck.streaming(8)
+            reader = next(iter(pools.values())).reader
+            r0 = reader.reads
+            every = sum(p.n_experts * p.expert_bytes for p in pools.values())
+            resize_pools(pools, every)
+            uncoalesced = sum(p.n_experts * len(p.projs) * len(p.parts)
+                              for p in pools.values())
+            self.assertLess(reader.reads - r0, uncoalesced // 4)
+            self.assertEqual(toy.wrong_slots(ck.ref, pools), [])
+        finally:
+            ck.close()
+
+
 if __name__ == "__main__":
     unittest.main()

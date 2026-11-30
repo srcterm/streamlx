@@ -26,6 +26,19 @@ from .stindex import SafetensorsIndex, TensorLoc
 
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
+try:
+    _MAX_IOV = min(512, os.sysconf("SC_IOV_MAX"))
+except (ValueError, OSError):
+    _MAX_IOV = 512
+_SCRATCH = threading.local()
+
+
+def _discard(n: int) -> memoryview:
+    """Per-worker scratch view for gap bytes coalesced inside one preadv."""
+    buf = getattr(_SCRATCH, "buf", None)
+    if buf is None or len(buf) < n:
+        buf = _SCRATCH.buf = bytearray(n)
+    return memoryview(buf)[:n]
 
 
 def open_nocache(path) -> int:
@@ -54,6 +67,8 @@ class ExpertReader:
         self.max_span = max_span
         self._fds: dict[str, int] = {}
         self._fd_lock = threading.Lock()
+        self._vec_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self._workers = workers
         self._ex = ThreadPoolExecutor(max_workers=workers)
         self.bytes_read = 0      # actual bytes off the device (incl. gap waste)
@@ -61,6 +76,9 @@ class ExpertReader:
         self._vectors: dict[str, np.ndarray] = {}   # tensor name -> its values
 
     def _fd(self, path: str) -> int:
+        fd = self._fds.get(path)
+        if fd is not None:
+            return fd
         with self._fd_lock:
             fd = self._fds.get(path)
             if fd is None:
@@ -68,6 +86,16 @@ class ExpertReader:
             return fd
 
     # -- planning ------------------------------------------------------------
+
+    def _balance(self, items, size_fn) -> list[list]:
+        """Greedy longest-first assignment of items into up to _workers buckets."""
+        buckets: list = [[] for _ in range(self._workers)]
+        loads = [0] * self._workers
+        for item in sorted(items, key=lambda x: -size_fn(x)):
+            i = loads.index(min(loads))
+            buckets[i].append(item)
+            loads[i] += size_fn(item)
+        return [b for b in buckets if b]
 
     def _plan(self, requests):
         """requests: [(key, path, off, n)] -> spans [(path, off, n, members)]
@@ -83,6 +111,30 @@ class ExpertReader:
                                  members + [(key, off - s_off, n)])
                     continue
             spans.append((path, off, n, [(key, 0, n)]))
+        return spans
+
+    def _plan_into(self, requests, merge_gap: int = 0):
+        """requests: [(path, off, n, buf)] -> spans
+        [(path, off, n, items, has_gap)] where each item is a writable view or
+        an int gap length to discard. Adjacent ranges (and gaps <= merge_gap)
+        coalesce into one scatter-gather preadv."""
+        spans = []
+        for path, off, n, buf in sorted(requests, key=lambda r: (r[0], r[1])):
+            if spans:
+                s_path, s_off, s_n, items, has_gap = spans[-1]
+                gap = off - (s_off + s_n)
+                need = 2 if gap > 0 else 1
+                if (path == s_path and 0 <= gap <= merge_gap
+                        and (off + n) - s_off <= self.max_span
+                        and len(items) + need <= _MAX_IOV):
+                    if gap > 0:
+                        items.append(gap)
+                        has_gap = True
+                    items.append(buf)
+                    spans[-1] = (s_path, s_off, (off + n) - s_off,
+                                 items, has_gap)
+                    continue
+            spans.append((path, off, n, [buf], False))
         return spans
 
     def read_ranges(self, requests, convert, wait=None) -> dict:
@@ -108,10 +160,14 @@ class ExpertReader:
         out: dict = {}
 
         def harvest(results):
+            bytes_tot = reads_tot = 0
             for n, conv in results:
-                self.bytes_read += n
-                self.reads += 1
+                bytes_tot += n
+                reads_tot += 1
                 out.update(conv)
+            with self._stats_lock:
+                self.bytes_read += bytes_tot
+                self.reads += reads_tot
 
         if len(spans) > self._workers:
             # One task per worker, not per span: a decode run makes tens of
@@ -119,13 +175,8 @@ class ExpertReader:
             # overhead was a few milliseconds per batch. Greedy longest-first
             # balancing keeps the buckets even; the device sees the same
             # spans at the same depth.
-            buckets: list = [[] for _ in range(self._workers)]
-            loads = [0] * self._workers
-            for sp in sorted(spans, key=lambda sp: -sp[2]):
-                i = loads.index(min(loads))
-                buckets[i].append(sp)
-                loads[i] += sp[2]
-            futs = [self._ex.submit(read_bucket, b) for b in buckets if b]
+            futs = [self._ex.submit(read_bucket, b)
+                    for b in self._balance(spans, lambda sp: sp[2])]
             if wait is not None:
                 wait(futs)
             for fut in futs:
@@ -138,34 +189,50 @@ class ExpertReader:
             harvest([fut.result()])
         return out
 
-    def read_into(self, requests, wait=None) -> None:
+    def read_into(self, requests, wait=None, merge_gap: int = 0) -> None:
         """[(path, off, n, buffer)]: each range read straight into `buffer`,
-        a writable view of the n bytes of memory it belongs in. Returns once
-        all are in; `wait` as in read_ranges. When a read fails (or `wait`
-        raises) it raises only once no range is still being written: what
-        the buffers hold then is the caller's to throw away."""
-        def read_bucket(bucket):
-            for path, off, n, buf in bucket:
-                got = os.preadv(self._fd(path), [buf], off)
-                if got != n:
-                    raise OSError(f"short read {got}/{n} at {off} of {path}")
-            return sum(r[2] for r in bucket), len(bucket)
+        a writable view of the n bytes of memory it belongs in. Contiguous
+        ranges (and gaps <= merge_gap, discarded via per-thread scratch)
+        coalesce into scatter-gather preadv calls. Returns once all are in;
+        `wait` as in read_ranges. When a read fails (or `wait` raises) it
+        raises only once no range is still being written: what the buffers
+        hold then is the caller's to throw away."""
+        if not requests:
+            return
+        spans = self._plan_into(requests, merge_gap)
 
-        # one task per worker, longest ranges first (as read_ranges)
-        buckets: list = [[] for _ in range(self._workers)]
-        loads = [0] * self._workers
-        for r in sorted(requests, key=lambda r: -r[2]):
-            i = loads.index(min(loads))
-            buckets[i].append(r)
-            loads[i] += r[2]
-        futs = [self._ex.submit(read_bucket, b) for b in buckets if b]
+        def read_span(span):
+            path, off, n, items, has_gap = span
+            iovs = ([_discard(x) if isinstance(x, int) else x for x in items]
+                    if has_gap else items)
+            got = os.preadv(self._fd(path), iovs, off)
+            if got != n:
+                raise OSError(f"short read {got}/{n} at {off} of {path}")
+            return n, 1
+
+        def read_bucket(bucket):
+            tot = 0
+            for sp in bucket:
+                n, _ = read_span(sp)
+                tot += n
+            return tot, len(bucket)
+
+        if len(spans) > self._workers:
+            futs = [self._ex.submit(read_bucket, b)
+                    for b in self._balance(spans, lambda sp: sp[2])]
+        else:
+            futs = [self._ex.submit(read_span, sp) for sp in spans]
         try:
             if wait is not None:
                 wait(futs)
+            bytes_tot = reads_tot = 0
             for fut in futs:
                 n, reads = fut.result()
-                self.bytes_read += n
-                self.reads += reads
+                bytes_tot += n
+                reads_tot += reads
+            with self._stats_lock:
+                self.bytes_read += bytes_tot
+                self.reads += reads_tot
         except BaseException:
             _all_done(futs)        # the other buckets write on until done
             raise
@@ -210,17 +277,21 @@ class ExpertReader:
         """A tensor with one value per expert (nvfp4's global_scale), read
         whole the first time and kept."""
         v = self._vectors.get(loc.name)
-        if v is None and loc.derived:
+        if v is not None:
+            return v
+        if loc.derived:
             raise RuntimeError(f"{loc.name}: its values are computed at load "
                                "and were not handed to the reader")
-        if v is None:
-            n = loc.shape[0] * loc.row_stride
-            raw = os.pread(self._fd(loc.path), n, loc.abs_start)
-            if len(raw) != n:
-                raise OSError(f"short read of {loc.name}")
-            v = self._vectors[loc.name] = np.frombuffer(
-                raw, dtype=_NP_VIEW[loc.dtype])
-        return v
+        with self._vec_lock:
+            v = self._vectors.get(loc.name)
+            if v is None:
+                n = loc.shape[0] * loc.row_stride
+                raw = os.pread(self._fd(loc.path), n, loc.abs_start)
+                if len(raw) != n:
+                    raise OSError(f"short read of {loc.name}")
+                v = self._vectors[loc.name] = np.frombuffer(
+                    raw, dtype=_NP_VIEW[loc.dtype])
+            return v
 
     def experts_from_arrays(self, layer_triples: dict, ids: list[int],
                             arrays: dict) -> dict:
@@ -232,8 +303,9 @@ class ExpertReader:
                 for e in ids}
 
     def reset_stats(self) -> None:
-        self.bytes_read = 0
-        self.reads = 0
+        with self._stats_lock:
+            self.bytes_read = 0
+            self.reads = 0
 
     def close(self) -> None:
         self._ex.shutdown(wait=True)
