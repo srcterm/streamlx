@@ -1,0 +1,152 @@
+"""Shared session loading and chunked prefill helpers for `serve` and `generate`."""
+
+from __future__ import annotations
+
+import sys
+import time
+from dataclasses import dataclass
+
+import mlx.core as mx
+
+from .integrate import load_streaming_model, prefill_cache
+from .pipeline_adapters import (
+    adapter_for,
+    default_draft,
+    greedy,
+    headless_adapter,
+    load_drafter,
+)
+
+# Each chunk's expert sweep reads ~every expert once, so prefill bytes scale
+# ~1/chunk. 4096 halves 2048's reads for modest peak memory.
+PREFILL_STEP = 4096
+
+
+@dataclass
+class StreamingSession:
+    """Loaded streaming trunk, expert pools, reader, and optional drafter/adapter."""
+
+    model: object
+    tokenizer: object
+    pools: dict
+    reader: object
+    drafter: object
+    adapter: object
+    draft_k: int
+
+    def close(self) -> None:
+        """Release adapter/model/reader executors and file descriptors."""
+        for obj in (self.adapter, self.model, self.reader):
+            fn = getattr(obj, "close", None)
+            if callable(fn):
+                fn()
+
+
+def load_session(model_dir: str, initial_budget_bytes: int, *,
+                 draft_head: str = "auto", draft_k: int | None = None,
+                 trust_remote_code: bool = False,
+                 tokenizer_config: dict | None = None,
+                 log_prefix: str = "[streamlx]") -> StreamingSession:
+    """Load the streaming trunk, optional draft head, and pipeline adapter."""
+    t0 = time.time()
+    model, tokenizer, pools, reader = load_streaming_model(
+        str(model_dir), initial_budget_bytes,
+        trust_remote_code=trust_remote_code,
+        tokenizer_config=tokenizer_config)
+    print(f"{log_prefix} trunk loaded in {time.time() - t0:.1f}s; "
+          f"{len(pools)} pools", file=sys.stderr)
+
+    head, k = default_draft(model_dir, draft_head, draft_k)
+    drafter = None
+    if head:
+        t0 = time.time()
+        try:
+            drafter = load_drafter(head, model, reader)
+        except Exception as e:
+            if draft_head != "auto":   # one that was asked for
+                raise
+            print(f"{log_prefix} the checkpoint's draft head did not load "
+                  f"({type(e).__name__}: {e}): decoding without it",
+                  file=sys.stderr)
+
+    ad = None
+    if drafter is not None:
+        ad = adapter_for(model, drafter)
+        print(f"{log_prefix} draft head in {time.time() - t0:.1f}s, up to "
+              f"{k} tokens " + ("a forward" if getattr(ad, "batched", 0)
+                                else "in flight"), file=sys.stderr)
+    elif draft_head == "auto":    # none, or one that did not load
+        ad = headless_adapter(model, pools)    # drafts by copy alone
+
+    return StreamingSession(model=model, tokenizer=tokenizer, pools=pools,
+                            reader=reader, drafter=drafter, adapter=ad,
+                            draft_k=k)
+
+
+def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
+                   adapter=None, eval_last: bool = False,
+                   before_eval=None, after_chunk=None):
+    """Prefill `sum(sizes)` tokens of `prompt` in chunks under `prefill_cache`.
+
+    Evaluates `[c.state for c in cache]` and any tap rows per chunk, primes
+    `adapter` per chunk (without holding earlier chunks' tap rows in RAM), and
+    clears the MLX buffer cache between chunks.
+
+    - `before_eval(cache)`: optional hook run before `mx.eval` (e.g. KV
+      quantization).
+    - `after_chunk(done, n, later) -> list[int] | None`: optional hook run
+      after each chunk; returning a list replaces the remaining chunk sizes.
+    - `eval_last=True`: folds `greedy(logits[0, -1])` into the final chunk's
+      eval and returns `(done, first_tok, last_hidden)`.
+      Otherwise returns `(done, None, None)`.
+    """
+    remaining = list(sizes)
+    if not remaining:
+        return 0, None, None
+    tokens = mx.array(prompt[:sum(remaining)])
+    done = 0
+    first_tok = None
+    last_hidden = None
+    while remaining:
+        n, remaining = remaining[0], remaining[1:]
+        is_last = not remaining
+        chunk = tokens[None, done:done + n]
+        with prefill_cache(cache):
+            if adapter is None:
+                logits = model(chunk, cache=cache)
+                rows = None
+            else:
+                logits, rows = adapter.forward_taps(chunk, cache)
+        if before_eval is not None:
+            before_eval(cache)
+        tok_mx = greedy(logits[0, -1]) if (eval_last and is_last) else None
+        eval_items = [[c.state for c in cache]]
+        if rows is not None:
+            eval_items.append(rows)
+        if tok_mx is not None:
+            eval_items.append(tok_mx)
+        mx.eval(*eval_items)
+        if tok_mx is not None:
+            first_tok = int(tok_mx.item())
+        if rows is not None and adapter is not None:
+            if eval_last and is_last:
+                if n > 1:
+                    nxt = prompt[done + 1:done + n]
+                    adapter.prime_pairs(rows[:, :-1],
+                                        mx.array([nxt], dtype=mx.int32))
+                    last_hidden = mx.array(rows[:, -1:])
+                    mx.eval(last_hidden)
+                else:
+                    last_hidden = rows
+            else:
+                nxt = prompt[done + 1:done + n + 1]
+                adapter.prime_pairs(rows, mx.array([nxt], dtype=mx.int32))
+        done += n
+        del logits, rows, tok_mx, eval_items
+        if remaining or n > 1:
+            mx.clear_cache()
+        if after_chunk is not None:
+            updated = after_chunk(done, n, remaining)
+            if updated is not None:
+                remaining = updated
+    return done, first_tok, last_hidden

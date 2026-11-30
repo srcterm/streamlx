@@ -180,8 +180,6 @@ class PoolsGrowBack(unittest.TestCase):
     holds its layer's)."""
 
     def test_whole_again(self):
-        from unittest import mock
-
         from streamlx.integrate import pool_bytes, resize_pools
         from streamlx.pool import all_held
 
@@ -191,22 +189,18 @@ class PoolsGrowBack(unittest.TestCase):
         every = sum(p.n_experts * p.expert_bytes for p in pools.values())
         resize_pools(pools, every)
         self.assertTrue(all_held(pools))
-        state = {"pools": pools}
-        cfg = {"budget_bytes": 2 * every}
-        with mock.patch.object(serve, "_STATE", state), \
-                mock.patch.object(serve, "_CFG", cfg), \
-                mock.patch.object(serve, "_HYST", every // 8), \
-                mock.patch.object(serve, "_GROW", every):
-            serve._fit_pools(0.75 * every, "a prompt chunk")
-            self.assertFalse(all_held(pools))
-            self.assertLess(pool_bytes(pools), every)
-            # short of the regrow threshold and of every expert: as it is
-            have = pool_bytes(pools)
-            serve._fit_pools(0.9 * every, "decoding")
-            self.assertEqual(pool_bytes(pools), have)
-            # room for every expert again, still less than _GROW more
-            serve._fit_pools(1.05 * every, "decoding")
-            self.assertTrue(all_held(pools))
+        gov = serve.MemoryGovernor(budget_bytes=2 * every,
+                                   hyst=every // 8, grow=every)
+        gov.fit_pools(pools, 0.75 * every, "a prompt chunk")
+        self.assertFalse(all_held(pools))
+        self.assertLess(pool_bytes(pools), every)
+        # short of the regrow threshold and of every expert: as it is
+        have = pool_bytes(pools)
+        gov.fit_pools(pools, 0.9 * every, "decoding")
+        self.assertEqual(pool_bytes(pools), have)
+        # room for every expert again, still less than grow more
+        gov.fit_pools(pools, 1.05 * every, "decoding")
+        self.assertTrue(all_held(pools))
 
 
 class CacheGrowth(unittest.TestCase):
@@ -217,8 +211,6 @@ class CacheGrowth(unittest.TestCase):
     chunk looked like 196 KB a token where the cache grew by 33)."""
 
     def test_windows_do_not_grow(self):
-        from unittest import mock
-
         from mlx_lm.models.cache import ArraysCache, CacheList
 
         def rows(n):
@@ -229,18 +221,51 @@ class CacheGrowth(unittest.TestCase):
         for c in cache:
             c[0].update_and_fetch(rows(8), rows(8))
             c[1][0] = mx.zeros((1, 3, 16))
-        state = {"mem": {"slope": None}}
+        gov = serve.MemoryGovernor()
         kv0 = cache[1][0].nbytes
-        with mock.patch.object(serve, "_STATE", state):
-            state["mem"]["gb0"] = serve._grown_bytes(cache)
-            for c in cache:                   # a prompt chunk of 300 tokens
-                c[0].update_and_fetch(rows(300), rows(300))
-            self.assertGreater(cache[0][0].keys.shape[2], 8)
-            serve._measure_slope(serve._grown_bytes(cache), 300)
+        gov.gb0 = serve._grown_bytes(cache)
+        for c in cache:                   # a prompt chunk of 300 tokens
+            c[0].update_and_fetch(rows(300), rows(300))
+        self.assertGreater(cache[0][0].keys.shape[2], 8)
+        gov.measure_slope(serve._grown_bytes(cache), 300)
         # the attention rows' buffer, which grows 256 rows at a time
-        self.assertEqual(state["mem"]["slope"],
-                         (cache[1][0].nbytes - kv0) / 300)
-        self.assertLess(state["mem"]["slope"], 1.5 * 2 * rows(1).nbytes)
+        self.assertEqual(gov.slope, (cache[1][0].nbytes - kv0) / 300)
+        self.assertLess(gov.slope, 1.5 * 2 * rows(1).nbytes)
+
+    def test_prefill_prompt_primes_per_chunk_and_matches_stock(self):
+        from streamlx.session import prefill_prompt
+
+        ck = toy.Checkpoint()
+        self.addCleanup(ck.close)
+        prompt = toy.prompt(12)
+        ref_cache = make_prompt_cache(ck.ref)
+        ref_lg = ck.ref(mx.array([prompt]), cache=ref_cache)
+        mx.eval(ref_lg)
+        want_first = int(mx.argmax(ref_lg[0, -1]).item())
+
+        primed = []
+
+        class _RecHead:
+            tap_layers = (3,)
+
+            def reset(self):
+                primed.clear()
+
+            def prime_pairs(self, hidden, next_ids=None):
+                primed.append((int(hidden.shape[1]),
+                               next_ids.reshape(-1).tolist()))
+
+        m, _ = ck.held()
+        ad = adapter_for(m, _RecHead())
+        cache = make_prompt_cache(m)
+        done, first, last_h = prefill_prompt(
+            m, cache, prompt, [5, 4, 3], adapter=ad, eval_last=True)
+        self.assertEqual((done, first), (12, want_first))
+        self.assertEqual(last_h.shape[1], 1)
+        # Chunk 0 (5 rows -> prompt[1:6]), chunk 1 (4 rows -> prompt[6:10]),
+        # chunk 2 (2 of 3 rows -> prompt[10:12], final row returned as last_h)
+        self.assertEqual([n for n, _ in primed], [5, 4, 2])
+        self.assertEqual([t for _, ts in primed for t in ts], prompt[1:])
 
 
 class TokenLogprob(unittest.TestCase):
