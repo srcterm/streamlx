@@ -1123,6 +1123,37 @@ class Controllers(unittest.TestCase):
                 raise RuntimeError("boom")
         self.assertEqual((box.x, box.y), (1, 2))
 
+    def test_decoder_gate_controls_forward_to_self_gate(self):
+        ck = toy.Checkpoint()
+        self.addCleanup(ck.close)
+        m, pools = ck.streaming(8)
+        ad = adapter_for(m, None)
+        dec = PipelinedDecoder(ad, pools, [], k_max=3, plain_fn=ad.plain,
+                               self_gate=True)
+        # Benchmark pattern (e.g. f172_small.py): toggle self_gate, _g_begin,
+        # drafting, and gate_probe/gate_min/gate_hold directly on decoder.
+        dec.gate_probe = 6
+        dec.gate_min = 3
+        dec.gate_early = 0.25
+        dec.gate_hold = 32
+        dec.gate_hold_max = 128
+        dec.gate_margin = 0.05
+        self.assertEqual(
+            (dec.gate.probe, dec.gate.min_samples, dec.gate.early,
+             dec.gate.hold, dec.gate.hold_max, dec.gate.margin),
+            (6, 3, 0.25, 32, 128, 0.05))
+        dec.self_gate = True
+        dec._g_begin("on")
+        self.assertTrue(dec.drafting and dec.gate.drafting)
+        dec.self_gate = False
+        self.assertFalse(dec.self_gate or dec.gate.enabled)
+        dec.drafting = False
+        self.assertFalse(dec.drafting or dec.gate.drafting)
+        self.assertIs(dec._g_spt, dec.gate.spt)
+        self.assertIs(dec._g_decisions, dec.gate.decisions)
+        dec._g_hold_cur = 64
+        self.assertEqual(dec.gate.hold_cur, 64)
+
 
 if __name__ == "__main__":
     unittest.main()

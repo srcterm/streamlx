@@ -556,6 +556,12 @@ class AdaptiveK:
         }
 
 
+def _gate_prop(attr: str, coerce=None):
+    return property(
+        lambda self: getattr(self.gate, attr),
+        lambda self, v: setattr(self.gate, attr, coerce(v) if coerce else v))
+
+
 class PipelinedDecoder:
     def __init__(self, adapter, pools: dict, cache: list, k_max: int = 3,
                  adaptive: bool = True, plain_fn=None, self_gate: bool = True,
@@ -599,13 +605,21 @@ class PipelinedDecoder:
         self._snap0 = True                 # False inside _decode (always keeps stream 0)
         self._exact_routing = bool(getattr(adapter, "exact_routing", False))
 
-    @property
-    def self_gate(self) -> bool:
-        return self.gate.enabled
+    self_gate = _gate_prop("enabled", bool)
+    drafting = _gate_prop("drafting", bool)
+    gate_probe = _gate_prop("probe")
+    gate_min = _gate_prop("min_samples")
+    gate_early = _gate_prop("early")
+    gate_hold = _gate_prop("hold")
+    gate_hold_max = _gate_prop("hold_max")
+    gate_margin = _gate_prop("margin")
+    # Legacy private gate hooks used by external benchmarks (F136/F141/F161/F172)
+    _g_spt = _gate_prop("spt")
+    _g_decisions = _gate_prop("decisions")
+    _g_hold_cur = _gate_prop("hold_cur")
 
-    @property
-    def drafting(self) -> bool:
-        return self.gate.drafting
+    def _g_begin(self, phase: str, hold: int = 0) -> None:
+        self.gate.begin(phase, hold)
 
     @property
     def adaptive(self) -> bool:

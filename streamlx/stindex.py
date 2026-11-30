@@ -50,22 +50,25 @@ def default_group_size(mode: str) -> int:
 
 
 @functools.lru_cache(maxsize=16)
-def _load_json(path: str, mtime_ns: int, size: int) -> dict:
+def _load_json(path: str, dev: int, ino: int, ctime_ns: int,
+               mtime_ns: int, size: int) -> dict:
     return json.loads(Path(path).read_text())
 
 
+def _read_json(path: Path) -> dict:
+    st = path.stat()
+    return _load_json(str(path.resolve()), st.st_dev, st.st_ino,
+                      st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+
+
 def read_config(model_dir: str | Path) -> dict:
-    """Read a checkpoint's config.json (cached by path, mtime, and size)."""
-    p = Path(model_dir) / "config.json"
-    st = p.stat()
-    return _load_json(str(p.resolve()), st.st_mtime_ns, st.st_size)
+    """Read a checkpoint's config.json (cached by path, identity, and stat)."""
+    return _read_json(Path(model_dir) / "config.json")
 
 
 def read_weight_map(model_dir: str | Path) -> dict[str, str]:
     """Read a checkpoint's model.safetensors.index.json weight_map (cached)."""
-    p = Path(model_dir) / "model.safetensors.index.json"
-    st = p.stat()
-    return _load_json(str(p.resolve()), st.st_mtime_ns, st.st_size)["weight_map"]
+    return _read_json(Path(model_dir) / "model.safetensors.index.json")["weight_map"]
 
 
 @dataclass(frozen=True)

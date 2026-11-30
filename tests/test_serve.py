@@ -267,6 +267,68 @@ class CacheGrowth(unittest.TestCase):
         self.assertEqual([n for n, _ in primed], [5, 4, 2])
         self.assertEqual([t for _, ts in primed for t in ts], prompt[1:])
 
+        # Full-prompt prefill with eval_last=False and a trailing 1-token chunk
+        # must never pass an empty next_ids array to prime_pairs.
+        primed.clear()
+
+        class _StrictHead(_RecHead):
+            def prime_pairs(self, hidden, next_ids=None):
+                if next_ids is None or next_ids.size == 0 or int(
+                        hidden.shape[1]) != int(next_ids.shape[1]):
+                    raise ValueError("mismatched or empty pair")
+                super().prime_pairs(hidden, next_ids)
+
+        ad_strict = adapter_for(m, _StrictHead())
+        done2, first2, last_h2 = prefill_prompt(
+            m, make_prompt_cache(m), prompt, [7, 4, 1],
+            adapter=ad_strict, eval_last=False)
+        self.assertEqual((done2, first2), (12, None))
+        self.assertEqual(last_h2.shape[1], 1)
+        self.assertEqual([n for n, _ in primed], [7, 4])
+        self.assertEqual([t for _, ts in primed for t in ts], prompt[1:])
+
+    def test_load_session_closes_resources_on_drafter_failure(self):
+        from unittest import mock
+
+        from streamlx import session
+
+        closed = []
+        dummy_model = types.SimpleNamespace(close=lambda: closed.append("model"))
+        dummy_reader = types.SimpleNamespace(close=lambda: closed.append("reader"))
+        with mock.patch.object(
+                session, "load_streaming_model",
+                return_value=(dummy_model, object(), {}, dummy_reader)), \
+                mock.patch.object(
+                    session, "default_draft", return_value=("/bad/head", 3)), \
+                mock.patch.object(
+                    session, "load_drafter",
+                    side_effect=FileNotFoundError("missing head")):
+            with self.assertRaises(FileNotFoundError):
+                session.load_session("/fake/model", 2**30,
+                                     draft_head="/bad/head")
+        self.assertEqual(closed, ["model", "reader"])
+
+    def test_pipelined_ignores_progress_callback_return_value(self):
+        ck = toy.Checkpoint()
+        self.addCleanup(ck.close)
+        seq, _ = toy.greedy(ck.ref, PROMPT, 4)
+        m, pools = ck.held()
+        ad = headless_adapter(m, pools)
+        dec = PipelinedDecoder(ad, pools, [], k_max=1, plain_fn=ad.plain)
+        seen = []
+
+        def noisy_cb(done, total):
+            seen.append((done, total))
+            return True  # non-None return must not overwrite chunk plan
+
+        out = [r.token for r in serve._pipelined(dec, dict(
+            model=m, tokenizer=_Tokenizer(), prompt_cache=make_prompt_cache(m),
+            prompt=list(PROMPT), max_tokens=4, prefill_step_size=3,
+            prompt_progress_callback=noisy_cb,
+            stream=mx.new_stream(mx.default_device())))]
+        self.assertEqual(out, seq[:4])
+        self.assertTrue(seen and seen[-1] == (len(PROMPT), len(PROMPT)))
+
 
 class TokenLogprob(unittest.TestCase):
     """The plain path's log-probabilities for mlx-lm's server: the chosen

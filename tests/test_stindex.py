@@ -103,6 +103,7 @@ class CheckpointFiles(unittest.TestCase):
 
     def test_cached_config_and_weight_map_invalidate_on_change(self):
         import json
+        import os
         import tempfile
 
         from streamlx.stindex import read_config, read_weight_map
@@ -111,14 +112,32 @@ class CheckpointFiles(unittest.TestCase):
             root = Path(tmp)
             cfg_p = root / "config.json"
             idx_p = root / "model.safetensors.index.json"
-            cfg_p.write_text(json.dumps({"model_type": "a"}))
+            cfg_p.write_text(json.dumps({"num_experts_per_tok": 4}))
             idx_p.write_text(json.dumps({"weight_map": {"k1": "s1"}}))
             c1 = read_config(root)
             self.assertIs(read_config(root), c1)
+            self.assertEqual(c1["num_experts_per_tok"], 4)
             self.assertEqual(read_weight_map(root), {"k1": "s1"})
-            # Updating file size/mtime invalidates cache immediately
-            cfg_p.write_text(json.dumps({"model_type": "b", "extra": 1}))
-            self.assertEqual(read_config(root)["model_type"], "b")
+
+            # Atomic replace preserving exact byte size and mtime_ns must still
+            # invalidate both config and weight-map caches.
+            st_cfg = cfg_p.stat()
+            tmp_cfg = root / "config.json.tmp"
+            tmp_cfg.write_text(json.dumps({"num_experts_per_tok": 8}))
+            os.utime(tmp_cfg, ns=(st_cfg.st_atime_ns, st_cfg.st_mtime_ns))
+            os.replace(tmp_cfg, cfg_p)
+            self.assertEqual(cfg_p.stat().st_size, st_cfg.st_size)
+            self.assertEqual(cfg_p.stat().st_mtime_ns, st_cfg.st_mtime_ns)
+            self.assertEqual(read_config(root)["num_experts_per_tok"], 8)
+
+            st_idx = idx_p.stat()
+            tmp_idx = root / "index.json.tmp"
+            tmp_idx.write_text(json.dumps({"weight_map": {"k1": "s2"}}))
+            os.utime(tmp_idx, ns=(st_idx.st_atime_ns, st_idx.st_mtime_ns))
+            os.replace(tmp_idx, idx_p)
+            self.assertEqual(idx_p.stat().st_size, st_idx.st_size)
+            self.assertEqual(idx_p.stat().st_mtime_ns, st_idx.st_mtime_ns)
+            self.assertEqual(read_weight_map(root), {"k1": "s2"})
 
 
 if __name__ == "__main__":

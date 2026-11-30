@@ -22,6 +22,17 @@ from .pipeline_adapters import (
 PREFILL_STEP = 4096
 
 
+def _close_all(*objs) -> None:
+    """Call idempotent .close() on each object, ignoring missing methods."""
+    for obj in objs:
+        fn = getattr(obj, "close", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 — never mask an earlier load error
+                pass
+
+
 @dataclass
 class StreamingSession:
     """Loaded streaming trunk, expert pools, reader, and optional drafter/adapter."""
@@ -35,11 +46,8 @@ class StreamingSession:
     draft_k: int
 
     def close(self) -> None:
-        """Release adapter/model/reader executors and file descriptors."""
-        for obj in (self.adapter, self.model, self.reader):
-            fn = getattr(obj, "close", None)
-            if callable(fn):
-                fn()
+        """Release adapter/drafter/model/reader executors and file descriptors."""
+        _close_all(self.adapter, self.drafter, self.model, self.reader)
 
 
 def load_session(model_dir: str, initial_budget_bytes: int, *,
@@ -56,31 +64,34 @@ def load_session(model_dir: str, initial_budget_bytes: int, *,
     print(f"{log_prefix} trunk loaded in {time.time() - t0:.1f}s; "
           f"{len(pools)} pools", file=sys.stderr)
 
-    head, k = default_draft(model_dir, draft_head, draft_k)
-    drafter = None
-    if head:
-        t0 = time.time()
-        try:
-            drafter = load_drafter(head, model, reader)
-        except Exception as e:
-            if draft_head != "auto":   # one that was asked for
-                raise
-            print(f"{log_prefix} the checkpoint's draft head did not load "
-                  f"({type(e).__name__}: {e}): decoding without it",
-                  file=sys.stderr)
+    drafter = ad = None
+    try:
+        head, k = default_draft(model_dir, draft_head, draft_k)
+        if head:
+            t0 = time.time()
+            try:
+                drafter = load_drafter(head, model, reader)
+            except Exception as e:
+                if draft_head != "auto":   # one that was asked for
+                    raise
+                print(f"{log_prefix} the checkpoint's draft head did not load "
+                      f"({type(e).__name__}: {e}): decoding without it",
+                      file=sys.stderr)
 
-    ad = None
-    if drafter is not None:
-        ad = adapter_for(model, drafter)
-        print(f"{log_prefix} draft head in {time.time() - t0:.1f}s, up to "
-              f"{k} tokens " + ("a forward" if getattr(ad, "batched", 0)
-                                else "in flight"), file=sys.stderr)
-    elif draft_head == "auto":    # none, or one that did not load
-        ad = headless_adapter(model, pools)    # drafts by copy alone
+        if drafter is not None:
+            ad = adapter_for(model, drafter)
+            print(f"{log_prefix} draft head in {time.time() - t0:.1f}s, up to "
+                  f"{k} tokens " + ("a forward" if getattr(ad, "batched", 0)
+                                    else "in flight"), file=sys.stderr)
+        elif draft_head == "auto":    # none, or one that did not load
+            ad = headless_adapter(model, pools)    # drafts by copy alone
 
-    return StreamingSession(model=model, tokenizer=tokenizer, pools=pools,
-                            reader=reader, drafter=drafter, adapter=ad,
-                            draft_k=k)
+        return StreamingSession(model=model, tokenizer=tokenizer, pools=pools,
+                                reader=reader, drafter=drafter, adapter=ad,
+                                draft_k=k)
+    except BaseException:
+        _close_all(ad, drafter, model, reader)
+        raise
 
 
 def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
@@ -95,10 +106,11 @@ def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
     - `before_eval(cache)`: optional hook run before `mx.eval` (e.g. KV
       quantization).
     - `after_chunk(done, n, later) -> list[int] | None`: optional hook run
-      after each chunk; returning a list replaces the remaining chunk sizes.
+      after each chunk; returning a `list` replaces the remaining chunk sizes.
     - `eval_last=True`: folds `greedy(logits[0, -1])` into the final chunk's
-      eval and returns `(done, first_tok, last_hidden)`.
-      Otherwise returns `(done, None, None)`.
+      eval. Returns `(done, first_tok, last_hidden)` where `last_hidden` is
+      populated whenever the final chunk reaches the end of `prompt` (leaving
+      an unpaired final hidden row).
     """
     remaining = list(sizes)
     if not remaining:
@@ -129,24 +141,28 @@ def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
         if tok_mx is not None:
             first_tok = int(tok_mx.item())
         if rows is not None and adapter is not None:
-            if eval_last and is_last:
-                if n > 1:
-                    nxt = prompt[done + 1:done + n]
-                    adapter.prime_pairs(rows[:, :-1],
-                                        mx.array([nxt], dtype=mx.int32))
+            # Prime only complete (hidden_i, next_token_i) pairs; if this
+            # chunk reaches the end of `prompt`, keep the unpaired final row
+            # as `last_hidden` instead of passing mismatched lengths.
+            n_rows = int(rows.shape[1])
+            nxt = prompt[done + 1:done + n_rows + 1]
+            paired = len(nxt)
+            if paired:
+                adapter.prime_pairs(
+                    rows if paired == n_rows else rows[:, :paired],
+                    mx.array([nxt], dtype=mx.int32))
+            if paired < n_rows:
+                if n_rows > 1:
                     last_hidden = mx.array(rows[:, -1:])
                     mx.eval(last_hidden)
                 else:
                     last_hidden = rows
-            else:
-                nxt = prompt[done + 1:done + n + 1]
-                adapter.prime_pairs(rows, mx.array([nxt], dtype=mx.int32))
         done += n
         del logits, rows, tok_mx, eval_items
         if remaining or n > 1:
             mx.clear_cache()
         if after_chunk is not None:
             updated = after_chunk(done, n, remaining)
-            if updated is not None:
+            if isinstance(updated, list):
                 remaining = updated
     return done, first_tok, last_hidden

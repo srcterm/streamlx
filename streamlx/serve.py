@@ -496,9 +496,12 @@ def _pipelined(dec, kwargs: dict):
         step = kwargs.get("prefill_step_size", PREFILL_STEP)
         tail = len(prompt) - 1
         sizes = [min(step, tail - i) for i in range(0, tail, step)] + [1]
+        def on_progress(done, _n, _l):
+            cb(done, len(prompt))
+
         _, first, last_row = prefill_prompt(
             model, cache, prompt, sizes, adapter=ad, eval_last=True,
-            after_chunk=lambda done, _n, _l: cb(done, len(prompt)))
+            after_chunk=on_progress)
         token = first
         dec.cache = ad.views(cache)
         prompt_tps = len(prompt) / (time.perf_counter() - tic)
