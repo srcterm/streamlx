@@ -78,23 +78,11 @@ def prefill_cache(cache):
         _PREFILL["cache"], _PREFILL["done"] = prev
 
 
-def _read_slab(reader: ExpertReader, reqs: list, slab: dict) -> dict:
-    """Fill a preallocated mini-slab via coalesced preadv and release views."""
-    try:
-        reader.read_into(reqs, merge_gap=reader.merge_gap)
-    finally:
-        reqs.clear()
-    return slab
-
-
 def _submit_slab(pool: StreamingSwitchMLP, ids: list[int],
                  slab: dict | None = None):
-    """Fill an evaluated [len(ids), ...] slab (reused or newly allocated on
-    the CPU stream) via direct read_into on the prefill read queue."""
-    if slab is None:
-        slab = pool.alloc_slab(len(ids))
-    reqs = pool.slab_requests(ids, slab)
-    return _pf_ex().submit(_read_slab, pool.reader, reqs, slab)
+    """Queue reading `ids` into a recycled MLX slab (zero-copy) or a lazily
+    allocated worker-thread slab (zero RAM while queued or cancelled)."""
+    return _pf_ex().submit(pool.read_slab, ids, slab)
 
 
 def _stock_sorted(n_routes: int, n_experts: int) -> bool:
@@ -469,24 +457,30 @@ class StreamingSwitchGLU(nn.Module):
                     if e in miss_set and e not in early_ids]
         own_batches = [need_ids[i0:i0 + self.sweep_batch]
                        for i0 in range(0, len(need_ids), self.sweep_batch)]
+        full_batches = sum(1 for ids in own_batches
+                           if len(ids) == self.sweep_batch)
         cap = max(self.sweep_batch, _NEXT_BYTES // pool.expert_bytes)
+        own_cap = min(cap, 4 * self.sweep_batch)
         own, sub, ahead = {}, 0, sum(len(ids) for ids, _ in early_batches)
         free_slabs: list[dict] = []
         inflight: list[tuple] = []
 
         def drain(limit: int) -> None:
             """Keep at most `limit` slab batches in flight on the GPU so slabs
-            recycle instead of piling up in RAM when the SSD outruns the GPU."""
+            recycle instead of piling up in RAM when the SSD outruns the GPU;
+            stop retaining finished slabs once no remaining full batch can
+            reuse them."""
             while len(inflight) > limit:
                 y_done, s_done, n_rows = inflight.pop(0)
                 mx.eval(y_done)
-                if n_rows == self.sweep_batch:
+                if (n_rows == self.sweep_batch
+                        and len(free_slabs) < full_batches - sub):
                     free_slabs.append(s_done)
 
         def queue(upto):   # this layer's missing batches, then the next one's
             nonlocal sub, ahead
             while sub < len(own_batches) and (
-                    sub <= upto or ahead + len(own_batches[sub]) <= cap):
+                    sub <= upto or ahead + len(own_batches[sub]) <= own_cap):
                 ids = own_batches[sub]
                 reused = (free_slabs.pop()
                           if len(ids) == self.sweep_batch and free_slabs
@@ -499,6 +493,7 @@ class StreamingSwitchGLU(nn.Module):
 
         def run_batch(slab, slab_rows: int, sel: np.ndarray,
                       inds: np.ndarray, eb: np.ndarray):
+            viewed = pool.view_slab(slab)
             xb = mx.take(x_rows, mx.array(row_of_pair[sel]), axis=0)
             wb = _pick(w, sel, flat_shape=True)
             if srt:
@@ -512,14 +507,14 @@ class StreamingSwitchGLU(nn.Module):
                     eb = np.append(eb, np.full(pad, eb[-1], np.uint32))
                     if wb is not None:
                         wb = mx.concatenate([wb, mx.zeros((pad,), wb.dtype)])
-                y = switch_forward(xb, mx.array(inds), slab, pool.qparams,
+                y = switch_forward(xb, mx.array(inds), viewed, pool.qparams,
                                    pool.act, escales=self._esc(mx.array(eb)),
                                    sorted_indices=True, weights=wb)  # [Nb, D]
                 if pad > 0:
                     y = y[:-pad]
             else:
                 y = switch_forward(xb[None], mx.array(inds)[None, :, None],
-                                   slab, pool.qparams, pool.act,
+                                   viewed, pool.qparams, pool.act,
                                    escales=self._esc(
                                        mx.array(eb)[None, :, None]),
                                    weights=None if wb is None
@@ -553,6 +548,7 @@ class StreamingSwitchGLU(nn.Module):
                     np.arange(len(res_uis), dtype=np.uint32), counts[res_uis])
                 outs.append(run_batch(res_slab, len(res_uis), res_sel,
                                       res_inds, res_eb))
+                del res_slab
             else:
                 outs.append(run_batch(pool.pool, pool.n_slots, res_sel,
                                       res_slots, res_eb))
@@ -562,7 +558,8 @@ class StreamingSwitchGLU(nn.Module):
             rows_used = [(ri, e, e2ui[e]) for ri, e in enumerate(ids)
                          if e in miss_set]
             if not rows_used:
-                if len(ids) == self.sweep_batch:
+                if (len(ids) == self.sweep_batch
+                        and len(free_slabs) < full_batches - sub):
                     free_slabs.append(slab)
                 return
             pool.sweep_experts += len(rows_used)
@@ -584,15 +581,17 @@ class StreamingSwitchGLU(nn.Module):
                         pool.adopt_row(e, slab, ri)
             inflight.append((y_b, slab, len(ids)))
 
-        for ids, fut in early_batches:
+        while early_batches:
+            ids, fut = early_batches.pop(0)
             t0 = time.perf_counter()
             slab = fut.result()
+            del fut
             pool.sweep_fetch_s += time.perf_counter() - t0
             ahead -= len(ids)
             queue(0)
             consume_slab(ids, slab)
             del slab
-            drain(2)
+            drain(1 if sub == len(own_batches) else 2)
 
         for bi, ids in enumerate(own_batches):
             t0 = time.perf_counter()
@@ -602,7 +601,7 @@ class StreamingSwitchGLU(nn.Module):
             queue(bi + 1)
             consume_slab(ids, slab)
             del slab
-            drain(2)
+            drain(1 if sub == len(own_batches) else 2)
 
         drain(0)
         free_slabs.clear()

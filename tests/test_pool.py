@@ -235,6 +235,65 @@ class ReadIntoCoalesce(unittest.TestCase):
         finally:
             ck.close()
 
+    def test_contiguous_runs_merge_destination_views(self):
+        ck = toy.Checkpoint()
+        try:
+            _, pools = ck.streaming(8)
+            pool = pools[0]
+            n_tensors = len(pool.projs) * len(pool.parts)
+
+            # One contiguous run [0..5] -> one merged request per tensor
+            slab = pool.alloc_slab(6)
+            reqs = pool.slab_requests(list(range(6)), slab)
+            self.assertEqual(len(reqs), n_tensors)
+            for (_, _, nb, buf), (proj, part) in zip(
+                    reqs, [(p, pt) for p in pool.projs for pt in pool.parts]):
+                want = 6 * pool.triples_loc[proj][part].row_stride
+                self.assertEqual(nb, want)
+                self.assertEqual(len(buf), want)
+
+            # Two contiguous runs [0, 1, 2] and [5, 6] -> two requests per tensor
+            slab2 = pool.alloc_slab(5)
+            reqs2 = pool.slab_requests([0, 1, 2, 5, 6], slab2)
+            self.assertEqual(len(reqs2), 2 * n_tensors)
+
+            # Verify preadv receives single-buffer views when reading [0..5]
+            # and loaded bytes match the reference weights bit-for-bit
+            iov_counts = []
+            real_preadv = os.preadv
+
+            def spy(fd, iovs, off):
+                iov_counts.append(len(iovs))
+                return real_preadv(fd, iovs, off)
+
+            with mock.patch("os.preadv", spy):
+                pool.reader.read_into(reqs)
+            self.assertTrue(iov_counts)
+            # Each merged tensor view is 1 buffer (adjacent tensors in a shard
+            # may still coalesce into one syscall, never one buffer per row)
+            self.assertLessEqual(sum(iov_counts), n_tensors)
+
+            ref_sw = ck.ref.model.layers[pool.layer].mlp.switch_mlp
+            for proj in pool.projs:
+                ref_p = getattr(ref_sw, proj)
+                for part in pool.parts:
+                    self.assertTrue(mx.array_equal(
+                        slab[proj][part], getattr(ref_p, part)[:6]))
+
+            # Oversized contiguous runs split at reader.max_span
+            w_stride = pool.triples_loc[pool.projs[0]]["weight"].row_stride
+            old_max = pool.reader.max_span
+            pool.reader.max_span = 2 * w_stride
+            try:
+                split_reqs = pool.slab_requests(list(range(6)), slab)
+                # 6 rows split into 3 chunks of 2 for each weight tensor
+                w_reqs = [r for r in split_reqs if r[2] == 2 * w_stride]
+                self.assertGreaterEqual(len(w_reqs), 3 * len(pool.projs))
+            finally:
+                pool.reader.max_span = old_max
+        finally:
+            ck.close()
+
 
 class ExpertSweep(unittest.TestCase):
     """Prefill sweep through direct-from-pool resident batches and contiguous
@@ -273,6 +332,90 @@ class ExpertSweep(unittest.TestCase):
                     if prefill_ids:
                         self.assertGreater(
                             sum(p.sweep_resident for p in pools.values()), 0)
+
+    def test_slabs_released_before_next_layer_readahead(self):
+        import gc
+        import weakref
+        import numpy as np
+        from streamlx.integrate import _submit_slab
+
+        class _TrackedSlab(dict):
+            pass
+
+        m, pools = self.ck.streaming(4)
+        l0 = m.model.layers[0].mlp.switch_mlp
+        l1 = m.model.layers[1].mlp.switch_mlp
+        l0._next = l1
+        l0.sweep_batch = 2
+        l1.sweep_batch = 2
+
+        orig_read0 = l0.pool.read_slab
+        orig_read1 = l1.pool.read_slab
+        l0_refs: list[weakref.ref] = []
+        early_fut_refs: list[weakref.ref] = []
+        live_during_next: list[tuple[int, int]] = []
+
+        def track0(ids, slab=None):
+            res = orig_read0(ids, slab)
+            if slab is None:
+                res = _TrackedSlab(res)
+                l0_refs.append(weakref.ref(res))
+            return res
+
+        def track1(ids, slab=None):
+            # Snapshot alive early futures and l0 slabs as l1 read-ahead runs
+            live_during_next.append((
+                sum(r() is not None for r in early_fut_refs),
+                sum(r() is not None for r in l0_refs),
+            ))
+            return orig_read1(ids, slab)
+
+        # Pre-populate 3 completed early batches on l0 (ids 0..5)
+        l0._early = [([i, i + 1], _submit_slab(l0.pool, [i, i + 1],
+                                               _TrackedSlab(l0.pool.alloc_slab(2))))
+                     for i in (0, 2, 4)]
+        for _, f in l0._early:
+            early_fut_refs.append(weakref.ref(f))
+            l0_refs.append(weakref.ref(f.result()))
+        del f
+
+        # Route all 32 experts on l0 so it has early + many own batches and
+        # triggers next-layer read-ahead onto l1
+        idx = np.arange(32, dtype=np.int32).reshape(1, 8, 4)
+        x = mx.ones((1, 8, l0.pool.triples_loc["down_proj"]["weight"].shape[1]),
+                    dtype=mx.bfloat16)
+        mx.eval(x)
+
+        was_gc = gc.isenabled()
+        gc.disable()
+        l0.pool.read_slab = track0
+        l1.pool.read_slab = track1
+        try:
+            with mock.patch("streamlx.integrate._NEXT_BYTES",
+                            4 * l0.pool.expert_bytes):
+                y = l0._expert_sweep(x, idx)
+                mx.eval(y)
+            # Let the first read-ahead batch run, cancel the rest, drain workers
+            if l1._early:
+                l1._early[0][1].result()
+            for _, f in (l1._early or [])[1:]:
+                f.cancel()
+            for _, f in (l1._early or [])[1:]:
+                if not f.cancelled():
+                    f.result()
+            l1._early = None
+
+            self.assertTrue(live_during_next, "next-layer read-ahead did not run")
+            # All consumed early futures are dropped before l1 read-ahead runs,
+            # and l0's live slabs stay bounded (<= 2 inflight + 1 current + 1 own)
+            self.assertEqual(max(ef for ef, _ in live_during_next), 0)
+            self.assertLessEqual(max(tot for _, tot in live_during_next), 4)
+            self.assertEqual(sum(r() is not None for r in l0_refs), 0)
+        finally:
+            l0.pool.read_slab = orig_read0
+            l1.pool.read_slab = orig_read1
+            if was_gc:
+                gc.enable()
 
 
 if __name__ == "__main__":

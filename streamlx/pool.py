@@ -200,9 +200,11 @@ def keepalive_wait(futures, first: bool = False) -> None:
 
 _DTYPE = {"U32": mx.uint32, "BF16": mx.bfloat16, "F16": mx.float16,
           "F32": mx.float32, "U8": mx.uint8, "U16": mx.uint16}
+_HOST_DTYPE = {"U32": np.uint32, "BF16": np.uint16, "F16": np.float16,
+               "F32": np.float32, "U8": np.uint8, "U16": np.uint16}
 
 
-def _storage(arr: mx.array) -> memoryview:
+def _storage(arr) -> memoryview:
     """The array's own memory as writable bytes (MLX exports an evaluated
     array's buffer, and the GPU reads what is written there). Hold it only
     while writing: a live view keeps MLX from updating the array in place."""
@@ -512,7 +514,24 @@ class StreamingSwitchMLP:
     def _fill_requests(self, pairs: list[tuple[int, int]],
                        target: dict) -> list:
         """reader.read_into's requests writing each (expert, row) into
-        `target`; 1D per-expert vectors (nvfp4's global_scale) copy from RAM."""
+        `target`; 1D per-expert vectors (nvfp4's global_scale) copy from RAM.
+        Contiguous runs in both checkpoint and target merge into one view
+        (split at reader.max_span so large fills still balance across workers)."""
+        if not pairs:
+            return []
+        ordered = sorted(pairs)
+        runs: list[tuple[int, int, int]] = []
+        e0, r0 = ordered[0]
+        cnt = 1
+        for e, r in ordered[1:]:
+            if e == e0 + cnt and r == r0 + cnt:
+                cnt += 1
+            else:
+                runs.append((e0, r0, cnt))
+                e0, r0, cnt = e, r, 1
+        runs.append((e0, r0, cnt))
+
+        max_span = self.reader.max_span
         reqs = []
         for proj in self.projs:
             for part in self.parts:
@@ -521,14 +540,23 @@ class StreamingSwitchMLP:
                 n = loc.row_stride
                 if len(loc.shape) == 1:
                     vec = memoryview(self.reader._vector(loc)).cast("B")
-                    for e, row in pairs:
-                        s = row * n
-                        mem[s:s + n] = vec[e * n:(e + 1) * n]
+                    for e, r, c in runs:
+                        s, nb = r * n, c * n
+                        mem[s:s + nb] = vec[e * n:e * n + nb]
                     continue
-                for e, row in pairs:
-                    path, off, n = loc.expert_range(e)
-                    s = row * n
-                    reqs.append((path, off, n, mem[s:s + n]))
+                step = max(1, max_span // n)
+                for e, r, c in runs:
+                    while c > 0:
+                        k = min(c, step)
+                        path, off, _ = loc.expert_range(e)
+                        if k > 1:
+                            loc.expert_range(e + k - 1)
+                        nb = k * n
+                        s = r * n
+                        reqs.append((path, off, nb, mem[s:s + nb]))
+                        e += k
+                        r += k
+                        c -= k
         return reqs
 
     def slot_requests(self, ids: list[int]) -> list:
@@ -552,6 +580,47 @@ class StreamingSwitchMLP:
     def slab_requests(self, ids: list[int], slab: dict) -> list:
         """reader.read_into's requests writing ids[i] into row i of `slab`."""
         return self._fill_requests([(e, i) for i, e in enumerate(ids)], slab)
+
+    def read_slab(self, ids: list[int], slab: dict | None = None) -> dict:
+        """Fill a contiguous [len(ids), ...] slab via coalesced preadv.
+
+        When `slab` is provided (a recycled MLX slab), bytes read straight
+        into its storage with zero copies. When `slab` is None, host buffers
+        allocate lazily on the worker thread (zero memory for queued or
+        cancelled futures, no zero-fill) and wrap into data-only mx.arrays
+        (stored dtypes; call view_slab() on the compute thread for BF16)."""
+        if slab is not None:
+            reqs = self.slab_requests(ids, slab)
+            try:
+                self.reader.read_into(reqs, merge_gap=self.reader.merge_gap)
+            finally:
+                reqs.clear()
+            return slab
+        n = len(ids)
+        host = {p: {part: np.empty(
+            (n,) + self.triples_loc[p][part].shape[1:],
+            dtype=_HOST_DTYPE[self.triples_loc[p][part].dtype])
+            for part in self.parts} for p in self.projs}
+        reqs = self.slab_requests(ids, host)
+        try:
+            self.reader.read_into(reqs, merge_gap=self.reader.merge_gap)
+        finally:
+            reqs.clear()
+        out = {}
+        for p in self.projs:
+            hp = host.pop(p)
+            out[p] = {part: mx.array(hp.pop(part)) for part in self.parts}
+        return out
+
+    def view_slab(self, slab: dict) -> dict:
+        """Apply zero-copy model-dtype views (uint16 -> bfloat16) on the
+        compute thread for a lazily allocated slab."""
+        return {p: {part: (
+            slab[p][part].view(mx.bfloat16)
+            if self.triples_loc[p][part].dtype == "BF16"
+            and slab[p][part].dtype != mx.bfloat16
+            else slab[p][part])
+            for part in self.parts} for p in self.projs}
 
     def resident(self, e: int) -> bool:
         return e in self.id2slot

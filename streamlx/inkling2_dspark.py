@@ -51,9 +51,12 @@ def _norm(x, weight, eps):
 
 
 class _GlobalCtx:
-    """Preallocated growing KV cache for a global draft layer. Appends context
-    in O(1) amortized (step=256) and writes the temporary block keys into the
-    tail without copying history."""
+    """Preallocated KV cache for a global draft layer. Grows in fixed
+    `step=256` chunks (avoiding per-step concatenation while keeping unused
+    tail memory bounded; `prime_pairs` reserves the full prompt in one
+    allocation, while sustained single-token growth copies history every
+    `step` tokens, O(N^2 / step) total). Writes the temporary block keys into
+    the preallocated tail without copying history."""
     step = 256
 
     def __init__(self, block: int):
