@@ -417,6 +417,63 @@ class ExpertSweep(unittest.TestCase):
             if was_gc:
                 gc.enable()
 
+    def test_sweep_batch_capped_by_bytes(self):
+        import numpy as np
+
+        m, pools = self.ck.streaming(4)
+        eb = pools[0].expert_bytes
+
+        # 3 experts fit in the byte cap -> sweep_batch == 3 (both layers)
+        with mock.patch("streamlx.integrate._SWEEP_BATCH_BYTES", 3 * eb):
+            sw0 = StreamingSwitchGLU(pools[0])
+            sw1 = StreamingSwitchGLU(pools[1])
+            self.assertEqual(sw0.sweep_batch, 3)
+            self.assertEqual(sw1.sweep_batch, 3)
+
+            sw0._next = sw1
+            seen0: list[int] = []
+            seen1: list[int] = []
+            orig0, orig1 = pools[0].read_slab, pools[1].read_slab
+
+            def spy0(ids, slab=None):
+                seen0.append(len(ids))
+                return orig0(ids, slab)
+
+            def spy1(ids, slab=None):
+                seen1.append(len(ids))
+                return orig1(ids, slab)
+
+            pools[0].read_slab = spy0
+            pools[1].read_slab = spy1
+            try:
+                idx = np.arange(32, dtype=np.int32).reshape(1, 8, 4)
+                x = mx.ones((1, 8, pools[0].triples_loc["down_proj"]["weight"].shape[1]),
+                            dtype=mx.bfloat16)
+                mx.eval(x)
+                y = sw0._expert_sweep(x, idx)
+                mx.eval(y)
+                early_lens = [len(ids) for ids, _ in (sw1._early or [])]
+                for _, f in (sw1._early or []):
+                    f.cancel()
+                for _, f in (sw1._early or []):
+                    if not f.cancelled():
+                        f.result()
+                sw1._early = None
+            finally:
+                pools[0].read_slab = orig0
+                pools[1].read_slab = orig1
+
+            self.assertTrue(seen0)
+            self.assertLessEqual(max(seen0), 3)
+            self.assertTrue(early_lens)
+            self.assertLessEqual(max(early_lens), 3)
+            if seen1:
+                self.assertLessEqual(max(seen1), 3)
+
+        # Single expert larger than byte cap -> clamps cleanly to 1
+        with mock.patch("streamlx.integrate._SWEEP_BATCH_BYTES", eb // 2):
+            self.assertEqual(StreamingSwitchGLU(pools[0]).sweep_batch, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

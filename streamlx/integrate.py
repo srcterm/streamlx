@@ -54,6 +54,12 @@ def _pf_ex():
 # those reads would go unused.
 _NEXT_MIN_COVERAGE = 0.7
 _NEXT_BYTES = 512 * 2**20
+# Per-batch caps for _expert_sweep and next-layer read-ahead: at most
+# _SWEEP_BATCH_MAX experts and _SWEEP_BATCH_BYTES per mini-slab so fresh
+# reader-thread NumPy slabs and in-flight GPU slabs stay bounded on large
+# experts (e.g. DeepSeek-V4.1, Inkling-2-Small, Mistral-Large-4).
+_SWEEP_BATCH_MAX = 16
+_SWEEP_BATCH_BYTES = 64 * 2**20
 
 # The cache of the prefill chunk in flight (prefill_cache), and the last layer
 # whose entry its streamed layers have evaluated.
@@ -108,14 +114,16 @@ class StreamingSwitchGLU(nn.Module):
         super().__init__()
         self.pool = pool
         # A chunk that routes more experts than the pool holds is swept
-        # (_expert_sweep), this many experts a batch.
-        self.sweep_batch = 16
+        # (_expert_sweep), capped at _SWEEP_BATCH_MAX experts and
+        # _SWEEP_BATCH_BYTES per mini-slab.
+        self.sweep_batch = max(
+            1, min(_SWEEP_BATCH_MAX,
+                   _SWEEP_BATCH_BYTES // max(1, pool.expert_bytes)))
         # Next-layer reads: the next streamed layer's wrapper (linked at
         # load), what a sweep may still queue for it (expert ids), the reads
-        # the previous layer started for this layer's next sweep ({expert id:
-        # future of its batch read}), and this layer's recent sweep routing
-        # (route counts, halved every sweep), which ranks what the previous
-        # layer reads.
+        # the previous layer started for this layer's next sweep ([(ids,
+        # future), ...]), and this layer's recent sweep routing (route counts,
+        # halved every sweep), which ranks what the previous layer reads.
         self._next = None
         self._todo = None
         self._early = None
@@ -364,8 +372,9 @@ class StreamingSwitchGLU(nn.Module):
 
     def _read_next_layer(self, ahead: int) -> None:
         """Queue the next layer's reads that fit under _NEXT_BYTES with this
-        sweep's `ahead` experts still to use. Each batch fills its contiguous
-        mini-slab directly via read_into."""
+        sweep's `ahead` experts still to use, sized to `nxt.sweep_batch`
+        (bounded by _SWEEP_BATCH_BYTES) and allocated lazily on the reader
+        threads via pool.read_slab."""
         if not self._todo:
             return
         nxt = self._next
@@ -402,18 +411,25 @@ class StreamingSwitchGLU(nn.Module):
 
         Resident experts run directly from the pool in one batch while the
         first missing batch is read from SSD (no pool copy, no stack). Missing
-        experts stream straight into preallocated contiguous mini-slabs via
-        coalesced scatter-gather preadv (zero intermediate bytes/arrays and
-        no mx.stack). Bitwise-exact vs the stock module: every output row
+        experts stream in contiguous mini-slabs (at most _SWEEP_BATCH_MAX
+        experts and _SWEEP_BATCH_BYTES per batch) via coalesced preadv with
+        merged destination views: fresh slabs (initial batches and next-layer
+        read-ahead) allocate uninitialized NumPy buffers lazily on the reader
+        thread (zero RAM while queued or cancelled), read into them, and copy
+        once into data-only mx.arrays off the compute thread (no mx.stack);
+        recycled slabs from `free_slabs` read straight into MLX storage with
+        zero copies. Bitwise-exact vs the stock module: every output row
         depends only on its own x row and its own expert, and sparse batches
         are padded when stock runs the sorted gather kernel (_stock_sorted).
 
-        Batches dispatch with async_eval so GPU compute overlaps SSD reads.
-        Reads run ahead of compute under _NEXT_BYTES: this sweep's missing
-        batches in id order, then the next layer's likely misses. The chunk's
-        most-routed missing experts are adopted into the pool's free slots
-        (never overwriting resident slots). One eval at the end materializes
-        the layer output and frees the mini-slabs before the next layer runs.
+        Batches dispatch with async_eval so GPU compute overlaps SSD reads,
+        with in-flight batches drained to bound slab memory and recycle full
+        slabs while remaining full batches can reuse them. Reads run ahead of
+        compute under _NEXT_BYTES: this sweep's missing batches in id order,
+        then the next layer's likely misses. The chunk's most-routed missing
+        experts are adopted into the pool's free slots (never overwriting
+        resident slots). One eval at the end materializes the layer output and
+        frees the mini-slabs before the next layer runs.
         """
         pool = self.pool
         b, t, k = idx.shape
