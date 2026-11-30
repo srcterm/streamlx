@@ -695,18 +695,45 @@ class StreamingSwitchMLP:
         resident changes, so outputs don't. Call it with nothing in flight
         on the pool (between requests). Returns the new count."""
         n = max(self.min_slots, min(int(n_slots), self.n_experts))
-        if n == self.n_slots:
+        if n == self.n_slots and all(
+                t.shape[0] == n for pr in self.pool.values()
+                for t in pr.values()):
             return n
         if not self.id2slot:
-            # Empty pool: allocate and evaluate target buffers locally before
-            # publishing so a failed allocation leaves the pool intact at its
-            # previous size (no concatenation copy, single eval per layer).
-            new_pool = {p: {part: mx.zeros(
-                (n,) + self.triples_loc[p][part].shape[1:],
-                dtype=_DTYPE[self.triples_loc[p][part].dtype])
-                for part in self.parts} for p in self.projs}
-            mx.eval([t for proj in new_pool.values() for t in proj.values()])
-            self.pool = new_pool
+            # Empty pool: replace one tensor at a time (no concatenation copy,
+            # transient peak bounded to a single tensor). On a mid-resize
+            # failure, keep self.pool and self.n_slots consistent and usable.
+            old_n = self.n_slots
+            done: list[tuple[str, str]] = []
+            try:
+                for proj in self.projs:
+                    for part in self.parts:
+                        if self.pool[proj][part].shape[0] == n:
+                            continue
+                        loc = self.triples_loc[proj][part]
+                        a = mx.zeros((n,) + loc.shape[1:],
+                                     dtype=_DTYPE[loc.dtype])
+                        mx.eval(a)
+                        self.pool[proj][part] = a
+                        done.append((proj, part))
+            except BaseException:
+                if done:
+                    if n > old_n:
+                        for proj, part in done:
+                            loc = self.triples_loc[proj][part]
+                            try:
+                                a = mx.zeros((old_n,) + loc.shape[1:],
+                                             dtype=_DTYPE[loc.dtype])
+                                mx.eval(a)
+                                self.pool[proj][part] = a
+                            except BaseException:
+                                break
+                    avail = min(t.shape[0] for pr in self.pool.values()
+                                for t in pr.values())
+                    self.n_slots = avail
+                    self.free = list(range(avail))
+                    self._slot_ver += 1
+                raise
             self.free = list(range(n))
             self.n_slots = n
             self._slot_ver += 1

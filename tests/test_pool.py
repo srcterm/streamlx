@@ -223,6 +223,41 @@ class WholeModel(unittest.TestCase):
         p2.ensure([0, 1, 2, 3, 4, 5, 6, 7])
         self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p2}), [])
 
+        # 3) Mid-resize failure after 1st tensor succeeded (grow & shrink)
+        # keeps pool consistent, usable, and bounded to 1-tensor peak
+        _, pools3 = self.ck.streaming(8)
+        p3 = pools3[0]
+        real_eval = mx.eval
+        calls = [0]
+
+        def fail_second(*a, **kw):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise RuntimeError("mid-grow")
+            return real_eval(*a, **kw)
+
+        with mock.patch("streamlx.pool.mx.eval", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                p3.resize(12)
+        self.assertEqual(p3.n_slots, 8)
+        self.assertTrue(all(t.shape[0] == 8 for pr in p3.pool.values()
+                            for t in pr.values()))
+        p3.ensure([0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p3}), [])
+
+        _, pools4 = self.ck.streaming(8)
+        p4 = pools4[0]
+        calls[0] = 0
+        with mock.patch("streamlx.pool.mx.eval", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                p4.resize(4)
+        self.assertEqual(p4.n_slots, 4)
+        self.assertEqual(p4.resize(4), 4)
+        self.assertTrue(all(t.shape[0] == 4 for pr in p4.pool.values()
+                            for t in pr.values()))
+        p4.ensure([0, 1, 2, 3])
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p4}), [])
+
 
 class ReadIntoCoalesce(unittest.TestCase):
     """read_into coalesces contiguous and near-contiguous ranges into
