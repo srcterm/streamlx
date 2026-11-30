@@ -150,20 +150,56 @@ class Rollback(unittest.TestCase):
                     self.assertEqual(same, n)
                     self.assertEqual(rolled > 0, wrong > 0)
 
-    def test_stream0_not_snapshotted(self):
+    def test_stream0_snapshot_contract(self):
+        # Public step() + rollback(snaps, 0) restores every layer to before
+        # stream 0 and reproduces reference next-token logits bit-for-bit.
         m, pools = self.ck.streaming(8)
         ad = adapter_for(m, None)
         cache = self.caches(m, None)
-        mx.eval(m(mx.array([PROMPT]), cache=cache))
+        ref_cache = self.caches(self.ck.ref, None)
+        mx.eval(m(mx.array([PROMPT]), cache=cache),
+                self.ck.ref(mx.array([PROMPT]), cache=ref_cache))
         dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=3,
                                adaptive=False, self_gate=False)
         _, _, snaps = dec.step([1, 2, 3], len(PROMPT))
-        self.assertTrue(all(layer_snaps[0] is None for layer_snaps in snaps))
-        self.assertTrue(all(layer_snaps[1] is not None
-                            and layer_snaps[2] is not None
-                            for layer_snaps in snaps))
+        self.assertTrue(all(ls[0] is not None for ls in snaps))
+        dec.rollback(snaps, 0)
+        self.assertEqual(cache[0].offset, len(PROMPT))
+        got = m(mx.array([[7]]), cache=cache)
+        want = self.ck.ref(mx.array([[7]]), cache=ref_cache)
+        mx.eval(got, want)
+        self.assertTrue(bool(mx.array_equal(got, want)))
+
+        # Built-in generate() skips stream-0 snapshots internally (always
+        # keeps stream 0) while restoring _snap0=True afterwards.
+        seq, _ = toy.greedy(self.ck.ref, PROMPT, 12)
+        m2, pools2 = self.ck.streaming(8)
+        ad2 = adapter_for(m2, _Head(seq, _Clock()))
+        cache2 = self.caches(m2, None)
+        logits, rows = ad2.forward_taps(mx.array([PROMPT]), cache2)
+        mx.eval(logits, rows)
+        dec2 = PipelinedDecoder(ad2, pools2, ad2.views(cache2), k_max=3,
+                                adaptive=False, self_gate=False, lookup=0)
+        seen_snaps = []
+        orig_step = dec2.step
+
+        def spy_step(toks, off):
+            outs, hids, sn = orig_step(toks, off)
+            seen_snaps.append(sn)
+            return outs, hids, sn
+
+        dec2.step = spy_step
+        out = dec2.generate(seq[0], rows[:, -1:], len(PROMPT), 12)
+        self.assertEqual(out, seq[:12])
+        self.assertTrue(seen_snaps)
+        for sn in seen_snaps:
+            self.assertTrue(all(ls[0] is None and ls[1] is not None
+                                for ls in sn))
+        self.assertTrue(dec2._snap0)
 
     def test_verify_skips_trimmable_snapshot_and_handles_wrap(self):
+        from mlx_lm.models.cache import BatchRotatingKVCache
+
         m, _ = self.ck.held()
         ad = adapter_for(m, None)
         # Pure KVCache: stays trimmable -> verify takes no snapshot
@@ -182,6 +218,28 @@ class Rollback(unittest.TestCase):
         self.assertIsNotNone(rec.snap)
         ad.rollback(rot, rec, 1)
         self.assertEqual(rot[0].offset, len(PROMPT) + 1)
+
+        # Padded BatchRotatingKVCache: max_size=8, left_padding=4, 6 occupied
+        # positions -> logical offset=2, physical _offset=6; 3-token verify
+        # crosses window 8 -> must snapshot so rollback does not crash
+        brot = [BatchRotatingKVCache(max_size=8, left_padding=[4])
+                for _ in m.layers]
+        mx.eval(m(mx.array([PROMPT[:6]]), cache=brot))
+        self.assertEqual(int(brot[0].offset.item()), 2)
+        self.assertEqual(brot[0]._offset, 6)
+        self.assertTrue(brot[0].is_trimmable())
+        _, _, rec = ad.verify([1, 2, 3], brot)
+        self.assertIsNotNone(rec.snap)
+        ad.rollback(brot, rec, 1)
+        self.assertEqual(brot[0]._offset, 7)
+        self.assertEqual(int(brot[0].offset.item()), 3)
+
+        # Unfamiliar cache class conservatively retains snapshot
+        class _CustomTrimmable:
+            def is_trimmable(self):
+                return True
+
+        self.assertFalse(ad._stays_trimmable([_CustomTrimmable()], 1))
 
 
 class OneForward(unittest.TestCase):

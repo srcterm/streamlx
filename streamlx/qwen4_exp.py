@@ -26,7 +26,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,6 +71,9 @@ class _PreadRows:
 
     def __init__(self, store, workers: int = 32):
         self._ahead = None      # (sorted row ids, their rows, the reads)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._inflight: set = set()
         if _PreadRows._ex is None:
             _PreadRows._ex = ThreadPoolExecutor(max_workers=workers,
                                                 thread_name_prefix="ple-rows")
@@ -90,9 +94,20 @@ class _PreadRows:
         self.cols = [arrays[name].shape[1] for name in store._tensor_names]
         self._fds = list(fds.values())
 
+    def _forget(self, fut) -> None:
+        with self._lock:
+            self._inflight.discard(fut)
+
     def close(self) -> None:
-        """Close the shard file descriptors opened by this reader."""
-        fds, self._fds = self._fds, []
+        """Stop accepting work, drain all outstanding reads, then close the
+        shard file descriptors opened by this reader."""
+        with self._lock:
+            self._closed = True
+            self._ahead = None
+            pending = list(self._inflight)
+            fds, self._fds = self._fds, []
+        if pending:
+            wait(pending)
         for fd in fds:
             try:
                 os.close(fd)
@@ -115,18 +130,36 @@ class _PreadRows:
                         raise OSError(f"short PLE read {got}/{n}")
 
         step = max(1, -(-ids.size // (4 * self.workers)))
-        return outs, [self._ex.submit(read, lo, min(ids.size, lo + step))
-                      for lo in range(0, ids.size, step)]
+        futs = []
+        with self._lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed PLE reader")
+            try:
+                for lo in range(0, ids.size, step):
+                    futs.append(self._ex.submit(read, lo,
+                                                min(ids.size, lo + step)))
+            finally:
+                self._inflight.update(futs)
+        for f in futs:
+            f.add_done_callback(self._forget)
+        return outs, futs
 
     def ahead(self, row_ids) -> None:
         ids = np.unique(np.asarray(row_ids, dtype=np.int64).reshape(-1))
-        self._ahead = (ids, *self._start(ids))
+        outs, reads = self._start(ids)
+        with self._lock:
+            if not self._closed:
+                self._ahead = (ids, outs, reads)
 
     def __call__(self, row_ids):
+        with self._lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed PLE reader")
+            ahead = self._ahead
         ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
         at = None
-        if self._ahead is not None and ids.size and self._ahead[0].size:
-            have, outs, reads = self._ahead
+        if ahead is not None and ids.size and ahead[0].size:
+            have, outs, reads = ahead
             at = np.minimum(np.searchsorted(have, ids), have.size - 1)
             if not (have[at] == ids).all():
                 at = None

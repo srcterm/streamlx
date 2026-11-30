@@ -218,20 +218,25 @@ class StandardMoEAdapter:
     # -- a step's tokens in one forward (PipelinedDecoder._mode) ------------
     @staticmethod
     def _stays_trimmable(cache, add: int) -> bool:
-        """Whether every cache entry will still be trimmable after `add`
-        tokens (RotatingKVCache stops being trimmable once it wraps)."""
+        """Whether every cache entry is a known trimmable cache that will
+        still be trimmable after `add` tokens (unfamiliar cache types
+        conservatively retain a snapshot)."""
         for c in cache:
-            if hasattr(c, "caches"):
+            cls = type(c).__name__
+            if cls == "CacheList":
                 if not StandardMoEAdapter._stays_trimmable(c.caches, add):
                     return False
-                continue
-            if not c.is_trimmable():
-                return False
-            mx_sz = getattr(c, "max_size", None)
-            if mx_sz is not None:
-                off = getattr(c, "offset", getattr(c, "_offset", None))
-                if off is None or off + add >= mx_sz:
+            elif cls in ("KVCache", "QuantizedKVCache", "BatchKVCache"):
+                if not c.is_trimmable():
                     return False
+            elif cls == "RotatingKVCache":
+                if not c.is_trimmable() or c.offset + add >= c.max_size:
+                    return False
+            elif cls == "BatchRotatingKVCache":
+                if not c.is_trimmable() or c._offset + add >= c.max_size:
+                    return False
+            else:
+                return False
         return True
 
     def verify(self, toks, cache):

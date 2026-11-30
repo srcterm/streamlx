@@ -197,6 +197,32 @@ class WholeModel(unittest.TestCase):
         self.assertEqual(len(p.id2slot), 4)
         self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
 
+    def test_resize_empty_failure_keeps_pool_usable(self):
+        # 1) Allocation failure while growing 8 -> 12 leaves pool intact at 8
+        _, pools = self.ck.streaming(8)
+        p = pools[0]
+        with mock.patch("streamlx.pool.mx.zeros", side_effect=RuntimeError("oom")):
+            with self.assertRaises(RuntimeError):
+                p.resize(12)
+        self.assertEqual(p.n_slots, 8)
+        self.assertEqual(p.resize(8), 8)
+        self.assertEqual(p.pool[p.projs[0]]["weight"].shape[0], 8)
+        p.ensure([0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
+
+        # 2) Eval failure while shrinking 8 -> 4 leaves pool intact at 8
+        _, pools2 = self.ck.streaming(8)
+        p2 = pools2[0]
+        with mock.patch("streamlx.pool.mx.eval", side_effect=RuntimeError("eval")):
+            with self.assertRaises(RuntimeError):
+                p2.resize(4)
+        self.assertEqual(p2.n_slots, 8)
+        for proj in p2.projs:
+            for part in p2.parts:
+                self.assertEqual(p2.pool[proj][part].shape[0], 8)
+        p2.ensure([0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p2}), [])
+
 
 class ReadIntoCoalesce(unittest.TestCase):
     """read_into coalesces contiguous and near-contiguous ranges into
@@ -528,6 +554,69 @@ class Keepalive(unittest.TestCase):
             self.assertTrue(f2.done())
         finally:
             th.join()
+
+    def test_qwen_ple_close_drains_inflight_reads(self):
+        import importlib.util
+        import os
+        import tempfile
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("mlx_vlm") is None:
+            self.skipTest("needs mlx-vlm")
+        import numpy as np
+        from streamlx.qwen4_exp import _PreadRows
+
+        data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data.tobytes())
+            path = f.name
+        try:
+            arr = SimpleNamespace(filename=path, offset=0, shape=(16, 8),
+                                  dtype=np.dtype(np.uint16))
+            store = SimpleNamespace(_tensor_names=["w"],
+                                    _shards=[(0, 16, {"w": arr})])
+            rows = _PreadRows(store, workers=2)
+            entered = threading.Event()
+            resume = threading.Event()
+            real_preadv = os.preadv
+            errors = []
+
+            def paused_preadv(fd, bufs, off):
+                entered.set()
+                resume.wait(timeout=5.0)
+                try:
+                    return real_preadv(fd, bufs, off)
+                except BaseException as e:
+                    errors.append(e)
+                    raise
+
+            with mock.patch("streamlx.qwen4_exp.os.preadv",
+                            side_effect=paused_preadv):
+                rows.ahead([0, 3, 7])
+                self.assertTrue(entered.wait(timeout=2.0))
+                _, outs, fut_list = rows._ahead
+                closer = threading.Thread(target=rows.close)
+                closer.start()
+                time.sleep(0.02)
+                # close() must wait for the paused worker before closing fds
+                self.assertTrue(closer.is_alive())
+                resume.set()
+                closer.join(timeout=5.0)
+                self.assertFalse(closer.is_alive())
+                for fut in fut_list:
+                    fut.result()
+            self.assertEqual(errors, [])
+            np.testing.assert_array_equal(outs[0], data[[0, 3, 7]])
+            # Closed reader refuses new work and close() is idempotent
+            with self.assertRaises(ValueError):
+                rows.ahead([1])
+            with self.assertRaises(ValueError):
+                rows([1])
+            rows.close()
+        finally:
+            os.unlink(path)
 
 
 if __name__ == "__main__":

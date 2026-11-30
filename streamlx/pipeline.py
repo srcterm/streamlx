@@ -445,6 +445,7 @@ class PipelinedDecoder:
         self._ranked: set = set()          # layers whose pools ranked
         self._io = deque()                 # (start, end, layer) a read
         self._k_cur = 0
+        self._snap0 = True                 # False inside _decode (always keeps stream 0)
         # an adapter whose begin() routes with the block's own code lets the
         # switch reuse that routing instead of syncing on it a second time
         self._exact_routing = bool(getattr(adapter, "exact_routing", False))
@@ -765,7 +766,7 @@ class PipelinedDecoder:
                 s.out = greedy(self.ad.logits(s.h)[0, -1])
                 mx.async_eval(s.out)         # run while the others finish
                 continue
-            if K > 1 and s.i > 0:
+            if K > 1 and (s.i > 0 or self._snap0):
                 t0 = time.perf_counter()
                 snaps[s.l][s.i] = self._snap(self.cache[s.l])
                 self.t_snap += time.perf_counter() - t0
@@ -995,7 +996,11 @@ class PipelinedDecoder:
             K = len(toks)
             self.k_hist[K] = self.k_hist.get(K, 0) + 1
             ts = time.perf_counter()
-            outs, hiddens, snaps = self.step(toks, offset)
+            self._snap0 = False
+            try:
+                outs, hiddens, snaps = self.step(toks, offset)
+            finally:
+                self._snap0 = True
             dt = time.perf_counter() - ts
             self._learn_time(K, dt)
             self.steps += 1

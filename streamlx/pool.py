@@ -698,14 +698,15 @@ class StreamingSwitchMLP:
         if n == self.n_slots:
             return n
         if not self.id2slot:
-            # Empty pool: release old buffers and allocate target size directly
-            # (no concatenation copy, single eval per layer).
-            self.pool = {}
-            self.pool = {p: {part: mx.zeros(
+            # Empty pool: allocate and evaluate target buffers locally before
+            # publishing so a failed allocation leaves the pool intact at its
+            # previous size (no concatenation copy, single eval per layer).
+            new_pool = {p: {part: mx.zeros(
                 (n,) + self.triples_loc[p][part].shape[1:],
                 dtype=_DTYPE[self.triples_loc[p][part].dtype])
                 for part in self.parts} for p in self.projs}
-            mx.eval([t for proj in self.pool.values() for t in proj.values()])
+            mx.eval([t for proj in new_pool.values() for t in proj.values()])
+            self.pool = new_pool
             self.free = list(range(n))
             self.n_slots = n
             self._slot_ver += 1
