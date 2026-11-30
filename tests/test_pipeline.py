@@ -293,13 +293,13 @@ class OneForward(unittest.TestCase):
         ad = adapter_for(m, SimpleNamespace(tap_layers=(3,)))
         dec = PipelinedDecoder(ad, pools, [], k_max=4, plain_fn=ad.plain)
         self.assertTrue(dec.one_forward and dec.self_gate)
-        dec._g_spt, dec._t_step = {"on": 0.02, "off": 0.03}, {4: 0.1}
+        dec.gate.spt, dec.k_ctrl.t_step = {"on": 0.02, "off": 0.03}, {4: 0.1}
         dec._mode()                                   # the same kind: kept
-        self.assertEqual(dec._g_spt["on"], 0.02)
+        self.assertEqual(dec.gate.spt["on"], 0.02)
         resize_pools(pools, sum(8 * p.expert_bytes for p in pools.values()))
         dec._mode()
         self.assertFalse(dec.one_forward)
-        self.assertEqual((dec._g_spt, dec._t_step),
+        self.assertEqual((dec.gate.spt, dec.k_ctrl.t_step),
                          ({"on": None, "off": None}, {}))
 
     def test_streams_where_experts_are_read(self):
@@ -470,7 +470,7 @@ class DecodeLoop(unittest.TestCase):
         dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=3,
                                adaptive=False, plain_fn=ad.plain,
                                self_gate=True, lookup=0)   # the head's drafts
-        dec.gate_probe, dec.gate_min, dec.gate_hold = 8, 4, 16
+        dec.gate.probe, dec.gate.min_samples, dec.gate.hold = 8, 4, 16
         ran, charged = [], {"step": [], "plain": [], "undrafted": []}
 
         def spending(name, fn, seconds):
@@ -481,19 +481,19 @@ class DecodeLoop(unittest.TestCase):
                 return fn(*a, **kw)
             return run
 
-        account = dec._gate_account
+        account = dec.gate.account
 
         def recording(dt, tokens):
             # a plain step with drafting on: the head had nothing to propose
             kind = ("undrafted" if ran[-1] == "plain" and dec.drafting
                     else ran[-1])
-            charged[kind].append(dt + dec._g_draft)
+            charged[kind].append(dt + dec.gate.draft_s)
             account(dt, tokens)
 
         dec.plain_fn = spending("plain", dec.plain_fn, self.PLAIN)
         dec.step = spending("step", dec.step, self.STEP)
         dec.rollback = spending("rollback", dec.rollback, self.ROLLBACK)
-        dec._gate_account = recording
+        dec.gate.account = recording
         with mock.patch.object(pipeline, "time", clock):
             out = dec.generate(seq[0], rows[:, -1:], len(PROMPT), n)
         self.assertEqual(out, seq[:len(out)])
@@ -505,11 +505,11 @@ class DecodeLoop(unittest.TestCase):
         self.assertGreater(len(charged["plain"]), 8)
         self.assertEqual(set(charged["step"]), {drafting})
         self.assertEqual(set(charged["plain"]), {plain})
-        on, off = dec._g_spt["on"], dec._g_spt["off"]
+        on, off = dec.gate.spt["on"], dec.gate.spt["off"]
         self.assertEqual(off, plain)                 # a token a plain step
         self.assertGreaterEqual(on, drafting / dec.k_max)
         self.assertLessEqual(on, drafting)
-        self.assertTrue(dec._g_decisions)
+        self.assertTrue(dec.gate.decisions)
 
 
 class _CountingHead(_Head):
@@ -595,7 +595,7 @@ class RunAhead(unittest.TestCase):
         head = _CountingHead(self.seq, _Clock(), lambda: len(out))
         dec, cache, row = self._decoder(head, k_max=3, adaptive=False,
                                         self_gate=True, lookup=0)
-        dec.gate_probe, dec.gate_min, dec.gate_hold = 8, 4, 16
+        dec.gate.probe, dec.gate.min_samples, dec.gate.hold = 8, 4, 16
         out.append(self.seq[0])
         got = dec.generate(self.seq[0], row, len(PROMPT), N,
                            on_token=out.append)
@@ -804,17 +804,17 @@ class CopiedDrafts(unittest.TestCase):
         for run, rate, drafts in ((16, pipeline._LK_PRIOR, 13), (16, 1.0, 15),
                                   (16, 0.9, 6), (16, 0.5, 1), (16, 0.0, 1),
                                   (8, 1.0, 8)):
-            dec.lookup.run, dec._calib[10] = run, rate
+            dec.lookup.run, dec.k_ctrl.calib[10] = run, rate
             self.assertEqual(len(dec._copied()[0]), drafts)
 
     def test_outside_the_gate(self):
         seq = self.seq
         dec, row, ctx = self._decode(lambda seq: PROMPT + seq, plain=True,
                                      self_gate=True)
-        dec._g_begin("off", hold=10**6)           # drafting held off
+        dec.gate.begin("off", hold=10**6)           # drafting held off
         charged = []
-        account = dec._gate_account
-        dec._gate_account = lambda dt, n: (charged.append(n), account(dt, n))
+        account = dec.gate.account
+        dec.gate.account = lambda dt, n: (charged.append(n), account(dt, n))
         out = dec.generate(seq[0], row, len(PROMPT), N, context=ctx)
         self.assertEqual(out, seq[:N])
         self.assertGreater(dec.lookup.kept, N // 3)
@@ -824,7 +824,7 @@ class CopiedDrafts(unittest.TestCase):
         # without the copy every step is plain
         dec, row, _ = self._decode(lambda seq: PROMPT, plain=True,
                                    self_gate=True, lookup=0)
-        dec._g_begin("off", hold=10**6)
+        dec.gate.begin("off", hold=10**6)
         out = dec.generate(seq[0], row, len(PROMPT), N, context=PROMPT)
         self.assertEqual(out, seq[:N])
         self.assertEqual(dec.plain_steps, N - 1)
@@ -1047,6 +1047,58 @@ class InklingLoop(unittest.TestCase):
                 # the cache holds the prompt and every token out but the
                 # last, which it holds too when a later stream ran it
                 self.assertIn(ad.offset(views) - len(prompt), (n - 1, n))
+
+
+class Controllers(unittest.TestCase):
+    """SelfGate and AdaptiveK state machines tested in isolation."""
+
+    def test_self_gate_probe_early_abort_backoff_and_reset(self):
+        g = pipeline.SelfGate(True, probe=6, min_samples=3, early=0.15,
+                              hold=10, hold_max=40, margin=0.02)
+        self.assertFalse(g.drafting)
+        # 2 cold + 1 settle + 6 off samples at 1.0 s/tok -> flips to on
+        for _ in range(9):
+            g.account(1.0, 1)
+        self.assertTrue(g.drafting)
+        self.assertEqual(g.spt["off"], 1.0)
+        # 1 settle + 3 slow on samples (1.5 s/tok > 1.15) -> early abort to off
+        for _ in range(4):
+            g.account(1.5, 1)
+        self.assertFalse(g.drafting)
+        self.assertEqual(g.hold_cur, 10)
+        self.assertEqual(g.decisions[-1][2], "off")
+        # Drain hold -> re-probes on -> early abort again -> hold doubles to 20
+        g.account(1.0, 10)
+        self.assertTrue(g.drafting)
+        for _ in range(4):
+            g.account(1.5, 1)
+        self.assertFalse(g.drafting)
+        self.assertEqual(g.hold_cur, 20)
+        g.reset()
+        self.assertEqual((g.spt, g.hold_cur, g.drafting),
+                         ({"on": None, "off": None}, 10, False))
+
+    def test_adaptive_k_exploration_and_selection(self):
+        kc = pipeline.AdaptiveK(True, explore_every=10)
+        # Cold first 2 steps ignored by learn_time
+        kc.learn_time(2, 9.0)
+        kc.learn_time(2, 9.0)
+        self.assertEqual(kc.t_step, {})
+        for _ in range(3):
+            kc.learn_time(2, 1.0)
+        # With low conf best_k is 2, so unmeasured K=3 (<3 samples) is explored
+        k, explored = kc.choose_k([0.1, 0.1])
+        self.assertEqual((k, explored), (3, True))
+        for _ in range(3):
+            kc.learn_time(3, 1.1)
+        # High conf: K=3 gives 1+0.9+0.81=2.71 tok / 1.1s > K=2 (1.9/1.0)
+        k, explored = kc.choose_k([0.9, 0.9])
+        self.assertEqual((k, explored), (3, False))
+        # Low conf: K=2 wins
+        k, explored = kc.choose_k([0.1, 0.1])
+        self.assertEqual((k, explored), (2, False))
+        kc.reset_times()
+        self.assertEqual(kc.t_step, {})
 
 
 if __name__ == "__main__":
