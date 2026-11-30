@@ -42,6 +42,7 @@ import mlx.core as mx
 from mlx_lm.generate import generation_stream, wired_limit
 from mlx_lm.models.cache import make_prompt_cache
 
+from streamlx import attention
 from streamlx.integrate import (
     aggregate_stats,
     budget_within,
@@ -234,7 +235,7 @@ def main() -> int:
         dt = time.time() - t0
 
     st = aggregate_stats(pools)
-    peak = mx.get_peak_memory() / 1e9
+    peak = attention.peak_memory() / 1e9
     print(f"\n--- {n} tokens in {dt:.1f}s = {n/dt:.2f} tok/s | "
           f"model {size:.0f} GB on {ram:.0f} GB RAM | "
           f"peak resident {peak:.1f} GB | "

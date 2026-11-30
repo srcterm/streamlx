@@ -25,6 +25,19 @@ _HAS_FUSED = "force_fused" in (_SDPA.__doc__ or "")
 _FUSED = _HAS_FUSED
 _LIMIT = 256 * 2**20
 _BUILDS: dict = {}   # call class -> whether the stock call builds scores
+_SAVED_PEAK = 0      # highest peak observed before a probe had to reset it
+
+
+def peak_memory() -> int:
+    """Peak MLX memory since the last reset_peak_memory(), preserved even if
+    _builds_scores() probed mid-chunk."""
+    return max(mx.get_peak_memory(), _SAVED_PEAK)
+
+
+def reset_peak_memory() -> None:
+    global _SAVED_PEAK
+    _SAVED_PEAK = 0
+    mx.reset_peak_memory()
 
 
 def _kind(mask) -> str | None:
@@ -38,6 +51,7 @@ def _kind(mask) -> str | None:
 def _builds_scores(dq: int, dv: int, dtype, square: bool, kind: str) -> bool:
     """Probe once per call class: does the stock call allocate the score
     matrix (queries x keys) rather than stream it through a kernel?"""
+    global _SAVED_PEAK
     key = (dq, dv, dtype, square, kind)
     if key not in _BUILDS:
         n, s = (2048, 2048) if square else (512, 4096)
@@ -47,10 +61,14 @@ def _builds_scores(dq: int, dv: int, dtype, square: bool, kind: str) -> bool:
         m = {"none": None, "causal": "causal",
              "array": mx.ones((n, s), mx.bool_)}[kind]
         mx.eval(q, k, v, *([m] if kind == "array" else []))
-        mx.reset_peak_memory()
+        thresh = n * s * q.itemsize // 2
         base = mx.get_active_memory()
+        prev = mx.get_peak_memory()
+        if prev - base >= thresh // 2:
+            _SAVED_PEAK = max(_SAVED_PEAK, prev)
+            mx.reset_peak_memory()
         mx.eval(_SDPA(q, k, v, scale=1.0, mask=m))
-        _BUILDS[key] = mx.get_peak_memory() - base >= n * s * q.itemsize // 2
+        _BUILDS[key] = mx.get_peak_memory() - base >= thresh
     return _BUILDS[key]
 
 

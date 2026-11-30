@@ -216,7 +216,7 @@ def _grown_bytes(cache) -> int:
 
 
 def _fit_pools(target: float, why: str) -> None:
-    """Resize every expert pool (trunk and draft head) to `target` bytes in
+    """Resize the trunk expert pools to `target` bytes in
     all, at most --budget-gib: down by _HYST or more, up by _GROW or more
     (a resize copies every kept slot, ~1 s for 16 GiB), and up by any amount
     that lets the pools hold every expert again: a model that fits decodes
@@ -319,14 +319,14 @@ def _reset_peak() -> None:
     """Start a new peak measurement, keeping the request's highest so far for
     its summary line."""
     m = _STATE["mem"]
-    m["peak_all"] = max(m.get("peak_all", 0), mx.get_peak_memory())
-    mx.reset_peak_memory()
+    m["peak_all"] = max(m.get("peak_all", 0), attention.peak_memory())
+    attention.reset_peak_memory()
 
 
 def _govern_mark(cache) -> None:
     """Record decoding's peak above its pools and cache so far."""
     m = _STATE["mem"]
-    rest = (mx.get_peak_memory() - pool_bytes(_STATE["pools"] or {})
+    rest = (attention.peak_memory() - pool_bytes(_STATE["pools"] or {})
             - _cache_bytes(cache))
     m["peak_rest"] = max(m.get("peak_rest", 0), rest)
 
@@ -347,7 +347,7 @@ def _govern_chunk(cache, done: int, n: int, later: list[int], left: int,
     cb = _cache_bytes(cache)
     _measure_slope(_grown_bytes(cache), done)
     if n >= PREFILL_MIN:
-        held = (mx.get_peak_memory() - cb
+        held = (attention.peak_memory() - cb
                 - pool_bytes(_STATE["pools"] or {})
                 - (m["base"] if m["F"] is None else m["F"]))
         m["pre"] = max(m["pre"] or 0.0, held / n)
@@ -553,7 +553,7 @@ def _pipelined(dec, kwargs: dict):
                 from_draft=False, prompt_tokens=len(prompt),
                 prompt_tps=prompt_tps, generation_tokens=n,
                 generation_tps=n / (time.perf_counter() - tic),
-                peak_memory=mx.get_peak_memory() / 1e9,
+                peak_memory=attention.peak_memory() / 1e9,
                 finish_reason=finish_reason)
 
         start = ad.offset(dec.cache)
@@ -605,7 +605,7 @@ def _instrumented(fn):
         pools, reader = _STATE["pools"], _STATE["reader"]
         base = aggregate_stats(pools) if pools is not None else None
         r0 = reader.bytes_read if reader else 0
-        mx.reset_peak_memory()
+        attention.reset_peak_memory()
         _STATE["mem"]["peak_all"] = 0
         _govern_request(kwargs)
         paged = _STATE.get("paged")
@@ -655,7 +655,7 @@ def _instrumented(fn):
                     if dec.self_gate:
                         msg += f", gate {'on' if dec.drafting else 'off'}"
                 peak = max(_STATE["mem"].get("peak_all", 0),
-                           mx.get_peak_memory())
+                           attention.peak_memory())
                 msg += f" | peak {peak / 2**30:.1f} GiB"
                 if _CFG["memory_bytes"]:
                     pb = pool_bytes(_STATE["pools"])

@@ -88,6 +88,16 @@ class _PreadRows:
             self.parts.append(parts)
         self.starts = np.array(self.starts)
         self.cols = [arrays[name].shape[1] for name in store._tensor_names]
+        self._fds = list(fds.values())
+
+    def close(self) -> None:
+        """Close the shard file descriptors opened by this reader."""
+        fds, self._fds = self._fds, []
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _start(self, ids):
         """(rows, reads): the arrays the rows of `ids` are being read into."""
@@ -99,9 +109,10 @@ class _PreadRows:
 
         def read(lo, hi):
             for i in range(lo, hi):
-                for out, (fd, off, n, dt) in zip(outs, self.parts[shard[i]]):
-                    out[i] = np.frombuffer(os.pread(fd, n, off + local[i] * n),
-                                           dt)
+                for out, (fd, off, n, _dt) in zip(outs, self.parts[shard[i]]):
+                    got = os.preadv(fd, [out[i]], off + local[i] * n)
+                    if got != n:
+                        raise OSError(f"short PLE read {got}/{n}")
 
         step = max(1, -(-ids.size // (4 * self.workers)))
         return outs, [self._ex.submit(read, lo, min(ids.size, lo + step))
@@ -157,8 +168,9 @@ def _ple_layers(layers) -> list:
 def _ple_ahead(layers, ids, cache) -> None:
     """Start the row reads the PLE layers will make for token ids `ids`
     [1, T], the next tokens of `cache`'s sequence: the row ids by each
-    embedding's own hashing of its context and these tokens, so the reads
-    run while the layers below compute."""
+    embedding's own hashing of its context and these tokens, batched into one
+    eval so the reads run while the layers below compute."""
+    pending = []
     for i, layer in layers:
         emb = layer.ple.ple_embedding
         table = emb.ngram_embedding
@@ -170,7 +182,12 @@ def _ple_ahead(layers, ids, cache) -> None:
             emb(ids, _Context(None if cache is None else cache[i]))
         finally:
             emb.ngram_embedding = table
-        rows.ahead(np.asarray(rec.ids))     # a sync on a few integer ops
+        if rec.ids is not None:
+            pending.append((rows, rec.ids))
+    if pending:
+        mx.eval(*(r_ids for _, r_ids in pending))
+        for rows, r_ids in pending:
+            rows.ahead(np.asarray(r_ids))
 
 
 class _ScaledRows:
@@ -212,6 +229,15 @@ class Qwen4ExpText(nn.Module):
             k: getattr(lm.args, k)
             for k in ("hidden_size", "num_hidden_layers", "vocab_size",
                       "num_experts_per_tok", "num_experts")})
+        self._ple = _ple_layers(self.layers)
+
+    def close(self) -> None:
+        """Close file descriptors opened by any offloaded PLE row readers."""
+        for _, layer in self._ple:
+            table = layer.ple.ple_embedding.ngram_embedding
+            rows = getattr(getattr(table, "table", table), "_read_rows", None)
+            if isinstance(rows, _PreadRows):
+                rows.close()
 
     @property
     def layers(self):
@@ -222,8 +248,8 @@ class Qwen4ExpText(nn.Module):
 
     def forward(self, inputs, cache=None, **kw):
         """The language model's forward, its PLE rows read from the start."""
-        if getattr(inputs, "ndim", 0) == 2:
-            _ple_ahead(_ple_layers(self.layers), inputs, cache)
+        if getattr(inputs, "ndim", 0) == 2 and self._ple:
+            _ple_ahead(self._ple, inputs, cache)
         return self.language_model(inputs, cache=cache, **kw)
 
     def __call__(self, inputs, cache=None, **kw):

@@ -163,7 +163,9 @@ class V41DSpark:
                                       reader=reader, tag=f"mtp.{s}")
             _wrap(st.blk, st.blk.ffn, pool)
             self.pools[key] = pool
-        mx.eval([st.parameters() for st in self.stages])
+        mx.eval([st.parameters() for st in self.stages],
+                [t for p in self.pools.values()
+                 for proj in p.pool.values() for t in proj.values()])
         self.reset()
 
     def _load(self, root: Path, spec: dict) -> None:

@@ -178,6 +178,25 @@ class WholeModel(unittest.TestCase):
         self.assertTrue(all(p.n_slots < p.n_experts for p in pools.values()))
         self.assertFalse(all_held(pools))
 
+    def test_resize_empty_and_populated_exact(self):
+        _, pools = self.ck.streaming(4)
+        p = pools[0]
+        v0 = p._slot_ver
+        # Empty-pool grow & shrink use direct allocation fast path
+        self.assertEqual(p.resize(12), 12)
+        self.assertEqual(len(p.free), 12)
+        self.assertGreater(p._slot_ver, v0)
+        self.assertEqual(p.pool[p.projs[0]]["weight"].shape[0], 12)
+        self.assertEqual(p.resize(6), 6)
+        self.assertEqual(len(p.free), 6)
+        # Populated-pool grow & shrink preserve resident expert bytes bit-exact
+        p.ensure([0, 3, 7, 11, 15, 19])
+        self.assertEqual(p.resize(10), 10)
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
+        self.assertEqual(p.resize(4), 4)
+        self.assertEqual(len(p.id2slot), 4)
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
+
 
 class ReadIntoCoalesce(unittest.TestCase):
     """read_into coalesces contiguous and near-contiguous ranges into

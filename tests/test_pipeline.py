@@ -593,6 +593,47 @@ class CopiedDrafts(unittest.TestCase):
             lk.push(t)
         self.assertEqual((lk.run, lk.propose(6)), (2, [3, 1, 2]))
 
+    def test_lookup_incremental_reset_and_unpack(self):
+        base = list(range(1, 20))
+        lk = pipeline.Lookup(3)
+        lk.reset(base)
+        for t in (50, 51, 52):
+            lk.push(t)
+        at_id = id(lk.at)
+        # Extending the exact previous sequence reuses self.at incrementally
+        ext = base + [50, 51, 52, 60, 2, 3, 4, 70]
+        lk.reset(ext)
+        self.assertEqual(id(lk.at), at_id)
+        fresh = pipeline.Lookup(3)
+        fresh.reset(ext)
+        self.assertEqual(lk.at, fresh.at)
+        for t in (2, 3, 4):
+            lk.push(t)
+            fresh.push(t)
+        self.assertEqual(lk.propose(4), fresh.propose(4))
+        self.assertEqual(lk.propose(4), [70, 2, 3, 4])
+
+        # Non-prefix reset rebuilds cleanly
+        lk.reset([9, 8, 7, 6])
+        self.assertNotEqual(id(lk.at), at_id)
+        self.assertEqual(len(lk.at), 1)
+
+        # Out-of-range token unpacks safely without breaking matches
+        lk.reset([1, 2, 3, 4, 5])
+        lk.push(1 << 25)
+        self.assertFalse(lk._pack)
+        for t in (1, 2, 3):
+            lk.push(t)
+        self.assertEqual(lk.propose(2), [4, 5])
+
+        # Decoder close() is idempotent
+        m, pools = self.ck.streaming(8)
+        dec = PipelinedDecoder(adapter_for(m, None), pools, [], k_max=2,
+                               adaptive=False, self_gate=False)
+        dec.close()
+        dec.close()
+        self.assertIsNone(dec.ex)
+
     def _decode(self, context, head=_MuteHead, plain=False, held=False, **kw):
         """(decoder, the head's first row, context(seq)) on the toy streamed,
         or with every expert held."""

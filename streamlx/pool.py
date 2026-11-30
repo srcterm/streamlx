@@ -697,6 +697,19 @@ class StreamingSwitchMLP:
         n = max(self.min_slots, min(int(n_slots), self.n_experts))
         if n == self.n_slots:
             return n
+        if not self.id2slot:
+            # Empty pool: release old buffers and allocate target size directly
+            # (no concatenation copy, single eval per layer).
+            self.pool = {}
+            self.pool = {p: {part: mx.zeros(
+                (n,) + self.triples_loc[p][part].shape[1:],
+                dtype=_DTYPE[self.triples_loc[p][part].dtype])
+                for part in self.parts} for p in self.projs}
+            mx.eval([t for proj in self.pool.values() for t in proj.values()])
+            self.free = list(range(n))
+            self.n_slots = n
+            self._slot_ver += 1
+            return n
         if n < self.n_slots:
             for e in list(self.id2slot)[:max(0, len(self.id2slot) - n)]:
                 self.id2slot.pop(e)
@@ -720,11 +733,12 @@ class StreamingSwitchMLP:
             self.free = free
             self._slot_ver += 1
         else:
+            add = n - self.n_slots
             for proj in self.projs:
                 for part in self.parts:
                     old = self.pool[proj][part]
                     a = mx.concatenate(
-                        [old, mx.zeros((n - self.n_slots,) + old.shape[1:],
+                        [old, mx.zeros((add,) + old.shape[1:],
                                        dtype=old.dtype)])
                     mx.eval(a)
                     self.pool[proj][part] = a

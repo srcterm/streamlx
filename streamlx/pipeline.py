@@ -109,6 +109,10 @@ _LK_MIN = 8
 _LK_CONF, _LK_PRIOR = 2.0, 0.95
 
 
+_PACK_BITS = 24
+_PACK_LIMIT = 1 << _PACK_BITS
+
+
 class Lookup:
     """Drafts by copy. Where the last `n` tokens occurred before, in the
     prompt or in the reply so far, a model rewriting a file, quoting or
@@ -121,28 +125,89 @@ class Lookup:
 
     def __init__(self, n: int = 3):
         self.n = max(1, n)
-        self.reset(())
+        self._pack = self.n <= 3
+        self.seq: list[int] = []
+        self.at: dict = {}
+        self.ptr = None
+        self.run = 0
+        self.proposed = self.kept = 0
+
+    def _key(self, seq: list[int], end: int):
+        n = self.n
+        if self._pack:
+            if n == 3:
+                return (seq[end - 3] << 48) | (seq[end - 2] << 24) | seq[end - 1]
+            if n == 2:
+                return (seq[end - 2] << 24) | seq[end - 1]
+            return seq[end - 1]
+        return tuple(seq[end - n:end])
 
     def reset(self, context) -> None:
-        """A new sequence: the prompt's tokens (all of them, cached or not)."""
+        """A new sequence: the prompt's tokens (all of them, cached or not).
+        Reuses the existing index incrementally when `context` extends the
+        previous sequence (multi-turn conversations)."""
         n = self.n
-        self.seq = [int(t) for t in context]
-        # the n tokens before a position -> that position, the latest one
-        self.at = {tuple(self.seq[p - n:p]): p
-                   for p in range(n, len(self.seq))}
+        old_len = len(self.seq)
+        if (isinstance(context, list) and old_len
+                and len(context) >= old_len
+                and context[:old_len] == self.seq):
+            tail = [int(t) for t in context[old_len:]]
+            tail_pack = (not tail or (
+                min(tail) >= 0 and max(tail) < _PACK_LIMIT))
+            self.seq.extend(tail)
+            if not self._pack or tail_pack:
+                start = max(n, old_len)
+            else:
+                self._pack = False
+                self.at = {}
+                start = n
+        else:
+            new_seq = [int(t) for t in context]
+            can_pack = (n <= 3 and (not new_seq or (
+                min(new_seq) >= 0 and max(new_seq) < _PACK_LIMIT)))
+            if (can_pack == self._pack and old_len
+                    and len(new_seq) >= old_len
+                    and new_seq[:old_len] == self.seq):
+                self.seq = new_seq
+                start = max(n, old_len)
+            else:
+                self._pack = can_pack
+                self.seq = new_seq
+                self.at = {}
+                start = n
+        at, seq = self.at, self.seq
+        if self._pack and n == 3:
+            for p in range(start, len(seq)):
+                at[(seq[p - 3] << 48) | (seq[p - 2] << 24) | seq[p - 1]] = p
+        elif self._pack and n == 2:
+            for p in range(start, len(seq)):
+                at[(seq[p - 2] << 24) | seq[p - 1]] = p
+        elif self._pack:
+            for p in range(start, len(seq)):
+                at[seq[p - 1]] = p
+        else:
+            for p in range(start, len(seq)):
+                at[tuple(seq[p - n:p])] = p
         self.ptr = None
         self.run = 0
         self.proposed = self.kept = 0
 
     def push(self, tok: int) -> None:
         """A committed token."""
+        tok = int(tok)
+        if self._pack and not (0 <= tok < _PACK_LIMIT):
+            self._pack = False
+            self.at = {tuple(self.seq[p - self.n:p]): p
+                       for p in range(self.n, len(self.seq))}
         seq, n, p = self.seq, self.n, len(self.seq)
         hit = self.ptr is not None and seq[self.ptr] == tok
         self.run = self.run + 1 if hit else 0
         if p >= n:
-            self.at[tuple(seq[p - n:p])] = p
+            self.at[self._key(seq, p)] = p
         seq.append(tok)
-        self.ptr = self.ptr + 1 if hit else self.at.get(tuple(seq[-n:]))
+        self.ptr = (self.ptr + 1 if hit
+                    else self.at.get(self._key(seq, len(seq)))
+                    if len(seq) >= n else None)
 
     def propose(self, depth: int) -> list[int]:
         """Up to `depth` tokens the copy goes on with."""
@@ -383,6 +448,12 @@ class PipelinedDecoder:
         # an adapter whose begin() routes with the block's own code lets the
         # switch reuse that routing instead of syncing on it a second time
         self._exact_routing = bool(getattr(adapter, "exact_routing", False))
+
+    def close(self) -> None:
+        """Shut down the decoder's read executor (idempotent)."""
+        ex, self.ex = self.ex, None
+        if ex is not None:
+            ex.shutdown(wait=True)
 
     # -- layer halves over the pools ---------------------------------------
     def _begin(self, s: Stream) -> None:

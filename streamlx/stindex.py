@@ -7,7 +7,6 @@ stacked tensor is one contiguous byte range: base + e * stride.
 
 from __future__ import annotations
 
-import glob
 import json
 import re
 import struct
@@ -15,7 +14,7 @@ from dataclasses import dataclass, replace
 from math import prod
 from pathlib import Path
 
-DTYPE_SIZE = {"U32": 4, "BF16": 2, "F16": 2, "F32": 4, "U16": 2, "U8": 1,
+DTYPE_SIZE = {"U32": 4, "BF16": 2, "F16": 2, "F32": 4, "U8": 1, "U16": 2,
               "F8_E4M3": 1, "F8_E5M2": 1}
 PROJS = ("gate_proj", "up_proj", "down_proj")
 # inkling2: gate and up in one projection, gate rows even and up rows odd
@@ -26,6 +25,22 @@ DS_PROJ = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj",
 PARTS = ("weight", "scales", "biases", "global_scale")
 # a float format's (bits, group size, mode) by bits x group size
 _FP_MODES = {64: (4, 16, "nvfp4"), 128: (4, 32, "mxfp4"), 256: (8, 32, "mxfp8")}
+
+# Single-pass pre-index patterns matching normalized tensor names (leading
+# `language_model.` stripped) -> capture group 1 is the block base (`layers.i`,
+# `mtp.s`, `mtp.layers.i`, ...).
+_RE_SRC = re.compile(
+    r"^(?:model\.)?(?:llm\.|language_model\.)?(.+?)\.mlp\.experts\."
+    r"(w13|w2)_weight(_scale|_amax)?$")
+_RE_DS = re.compile(
+    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.experts\.(w13|w[123])\."
+    r"(weight|scales|biases|global_scale)$")
+_RE_FUSED = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?(.+?)\.mlp\.experts\."
+    r"(gate_up_proj|down_proj)\.(weight|scales|biases|global_scale)$")
+_RE_SWITCH = re.compile(
+    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.switch_mlp\.(?:.+\.)?"
+    r"(gate_proj|up_proj|down_proj)\.(weight|scales|biases|global_scale)$")
 
 
 def default_group_size(mode: str) -> int:
@@ -61,7 +76,8 @@ class SafetensorsIndex:
         self.tensors: dict[str, TensorLoc] = {}
         # the files stock mlx-lm loads: model-0000x-of-0000y.safetensors, or
         # a small checkpoint's single model.safetensors
-        for shard in sorted(glob.glob(f"{self.model_dir}/model*.safetensors")):
+        for shard_path in sorted(Path(self.model_dir).glob("model*.safetensors")):
+            shard = str(shard_path)
             with open(shard, "rb") as f:
                 (hlen,) = struct.unpack("<Q", f.read(8))
                 hdr = json.loads(f.read(hlen))
@@ -77,6 +93,30 @@ class SafetensorsIndex:
         if not self.tensors:
             raise FileNotFoundError(
                 f"no model*.safetensors under {model_dir}")
+        self._switch: dict[str, dict[str, dict[str, TensorLoc]]] = {}
+        for name, loc in self.tensors.items():
+            norm = self._norm(name)
+            if (m := _RE_SRC.match(norm)) is not None:
+                base, proj, suffix = m.group(1), DS_PROJ[m.group(2)], m.group(3)
+                if suffix is None:
+                    n = loc.shape[-1] * DTYPE_SIZE[loc.dtype]
+                    part, loc = "weight", replace(
+                        loc, dtype="U32", shape=loc.shape[:-1] + (n // 4,))
+                elif suffix == "_scale":
+                    part, loc = "scales", replace(loc, dtype="U8")
+                else:
+                    part, loc = "global_scale", replace(loc, derived=True)
+                self._switch.setdefault(base, {}).setdefault(proj, {})[part] = loc
+                continue
+            m = _RE_DS.match(norm) or _RE_FUSED.match(norm)
+            if m is not None:
+                base = m.group(1)
+                proj = DS_PROJ.get(m.group(2), m.group(2))
+                self._switch.setdefault(base, {}).setdefault(proj, {})[m.group(3)] = loc
+                continue
+            if (m := _RE_SWITCH.match(norm)) is not None:
+                base, proj, part = m.group(1), m.group(2), m.group(3)
+                self._switch.setdefault(base, {}).setdefault(proj, {})[part] = loc
         # Quantization table: bits/group_size come from here (mixed-precision
         # checkpoints override per path), shapes only cross-check. Keys are
         # normalized so mlx-vlm's "language_model." prefix matches either way.
@@ -107,64 +147,14 @@ class SafetensorsIndex:
         float modes ship weight and scales only); weight and scales are
         required for every projection.
         """
-        out: dict[str, dict[str, TensorLoc]] = {}
         base = tag if tag is not None else f"layers.{layer}"
-        # Anchored at the start of the normalized name: a substring match
-        # also hits an MTP head that repeats the trunk's numbering
-        # (`mtp.layers.0.mlp.switch_mlp.*`). `_norm` strips `language_model.`;
-        # an optional `model.` may follow it. deepseek_v4 hangs the MoE
-        # block off `ffn`, not `mlp`.
-        anchored = re.compile(r"^(?:model\.)?" + re.escape(base)
-                              + r"\.(?:mlp|ffn)\.switch_mlp\.")
-        # DeepSeek's own names for the stacked experts (V4.1 oQ exports):
-        # `ffn.experts.w1/w3/w2` = gate / up / down; an oQ inkling2 export
-        # has `mlp.experts.w13/w2` = gate+up / down
-        ds_names = re.compile(r"^(?:model\.)?" + re.escape(base)
-                              + r"\.(?:mlp|ffn)\.experts\.(w13|w[123])\."
-                              + r"(weight|scales|biases|global_scale)$")
-        # mlx-lm's inkling2: `mlp.experts.gate_up_proj / down_proj`
-        fused = re.compile(r"^(?:model\.)?(?:language_model\.)?"
-                           + re.escape(base) + r"\.mlp\.experts\."
-                           + r"(gate_up_proj|down_proj)\."
-                           + r"(weight|scales|biases|global_scale)$")
-        # Inkling 2's source checkpoints (modelopt): `mlp.experts.w13_weight`
-        # / `w2_weight` and their `_scale`, bytes mlx-lm runs as they are
-        # (packed rows seen as uint32, fp8 scales as bytes); the nvfp4 tensor
-        # scale is computed at load from `_amax`
-        src = re.compile(r"^(?:model\.)?(?:llm\.|language_model\.)?"
-                         + re.escape(base)
-                         + r"\.mlp\.experts\.(w13|w2)_weight(_scale|_amax)?$")
-        for name, loc in self.tensors.items():
-            norm = self._norm(name)
-            if (m := src.match(norm)) is not None:
-                proj, suffix = DS_PROJ[m.group(1)], m.group(2)
-                if suffix is None:
-                    n = loc.shape[-1] * DTYPE_SIZE[loc.dtype]
-                    part, loc = "weight", replace(
-                        loc, dtype="U32", shape=loc.shape[:-1] + (n // 4,))
-                elif suffix == "_scale":
-                    part, loc = "scales", replace(loc, dtype="U8")
-                else:
-                    part, loc = "global_scale", replace(loc, derived=True)
-                out.setdefault(proj, {})[part] = loc
-                continue
-            ds = ds_names.match(norm) or fused.match(norm)
-            if ds is not None:
-                proj = DS_PROJ.get(ds.group(1), ds.group(1))
-                out.setdefault(proj, {})[ds.group(2)] = loc
-                continue
-            if anchored.match(norm) is None:
-                continue
-            for proj in PROJS:
-                for part in PARTS:
-                    if name.endswith(f"{proj}.{part}"):
-                        out.setdefault(proj, {})[part] = loc
+        out = self._switch.get(base, {})
         projs = FUSED if "gate_up_proj" in out else PROJS
         missing = [(p, q) for p in projs for q in ("weight", "scales")
                    if q not in out.get(p, {})]
         if missing:
             raise KeyError(f"layer {base}: missing switch tensors {missing}")
-        return {p: out[p] for p in projs}
+        return {p: dict(out[p]) for p in projs}
 
     def layer_expert_bytes(self, layer: int, tag: str | None = None) -> int:
         """Bytes for ONE expert of one layer (all projections+parts)."""

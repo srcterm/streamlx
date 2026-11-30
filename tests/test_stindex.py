@@ -40,6 +40,67 @@ class CheckpointFiles(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             SafetensorsIndex(ck.dir)
 
+    def test_glob_metacharacters_and_preindex_variants(self):
+        import json
+        import shutil
+        import struct
+        import tempfile
+
+        ck = toy.Checkpoint()
+        self.addCleanup(ck.close)
+        with tempfile.TemporaryDirectory(prefix="streamlx-glob-") as tmp:
+            bracket_dir = Path(tmp) / "ckpt[0]"
+            shutil.copytree(ck.dir, bracket_dir)
+            idx = SafetensorsIndex(str(bracket_dir))
+            t0 = idx.switch_triples(0)
+            self.assertEqual(set(t0), {"gate_proj", "up_proj", "down_proj"})
+
+            # Synthetic header covering switch_mlp, DeepSeek experts, fused
+            # inkling2, source modelopt w13/w2, and mtp.0 non-trunk tag
+            hdr = {}
+            off = 0
+            def add(name, dtype, shape, nbytes):
+                nonlocal off
+                hdr[name] = {"dtype": dtype, "shape": shape,
+                             "data_offsets": [off, off + nbytes]}
+                off += nbytes
+
+            for p in ("w1", "w3", "w2"):
+                add(f"model.layers.0.ffn.experts.{p}.weight", "U32", [4, 8, 2], 256)
+                add(f"model.layers.0.ffn.experts.{p}.scales", "BF16", [4, 8, 1], 64)
+            for p in ("w1", "w3", "w2"):
+                add(f"language_model.mtp.0.ffn.experts.{p}.weight", "U32", [4, 8, 2], 256)
+                add(f"language_model.mtp.0.ffn.experts.{p}.scales", "BF16", [4, 8, 1], 64)
+            for p in ("gate_up_proj", "down_proj"):
+                add(f"model.language_model.layers.1.mlp.experts.{p}.weight", "U32", [4, 8, 2], 256)
+                add(f"model.language_model.layers.1.mlp.experts.{p}.scales", "BF16", [4, 8, 1], 64)
+            for p in ("w13", "w2"):
+                add(f"model.llm.layers.2.mlp.experts.{p}_weight", "U8", [4, 8, 8], 256)
+                add(f"model.llm.layers.2.mlp.experts.{p}_weight_scale", "F8_E4M3", [4, 8, 1], 32)
+                add(f"model.llm.layers.2.mlp.experts.{p}_weight_amax", "F32", [4], 16)
+            syn_dir = Path(tmp) / "syn[1]"
+            syn_dir.mkdir()
+            raw = json.dumps(hdr).encode()
+            with open(syn_dir / "model.safetensors", "wb") as f:
+                f.write(struct.pack("<Q", len(raw)))
+                f.write(raw)
+                f.write(b"\x00" * off)
+            sidx = SafetensorsIndex(str(syn_dir))
+            self.assertEqual(set(sidx.switch_triples(0)),
+                             {"gate_proj", "up_proj", "down_proj"})
+            self.assertEqual(set(sidx.switch_triples(0, tag="mtp.0")),
+                             {"gate_proj", "up_proj", "down_proj"})
+            self.assertNotEqual(
+                sidx.switch_triples(0)["gate_proj"]["weight"].name,
+                sidx.switch_triples(0, tag="mtp.0")["gate_proj"]["weight"].name)
+            self.assertEqual(set(sidx.switch_triples(1)),
+                             {"gate_up_proj", "down_proj"})
+            l2 = sidx.switch_triples(2)
+            self.assertEqual(set(l2), {"gate_up_proj", "down_proj"})
+            self.assertTrue(l2["gate_up_proj"]["global_scale"].derived)
+            self.assertEqual(l2["gate_up_proj"]["weight"].dtype, "U32")
+            self.assertEqual(l2["gate_up_proj"]["scales"].dtype, "U8")
+
 
 if __name__ == "__main__":
     unittest.main()
