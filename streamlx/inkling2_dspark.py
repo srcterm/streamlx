@@ -50,6 +50,116 @@ def _norm(x, weight, eps):
                             eps)
 
 
+class _GlobalCtx:
+    """Preallocated growing KV cache for a global draft layer. Appends context
+    in O(1) amortized (step=256) and writes the temporary block keys into the
+    tail without copying history."""
+    step = 256
+
+    def __init__(self, block: int):
+        self.block = block
+        self.reset()
+
+    def reset(self) -> None:
+        self.keys = None
+        self.values = None
+        self.offset = 0
+
+    def _reserve(self, add: int, k_like, v_like) -> None:
+        need = self.offset + add + self.block
+        if self.keys is not None and self.keys.shape[2] >= need:
+            return
+        B, H, _, dk = k_like.shape
+        dv = v_like.shape[3]
+        cap = ((need + self.step - 1) // self.step) * self.step
+        if self.keys is None:
+            self.keys = mx.zeros((B, H, cap, dk), k_like.dtype)
+            self.values = mx.zeros((B, H, cap, dv), v_like.dtype)
+        else:
+            extra = cap - self.keys.shape[2]
+            self.keys = mx.concatenate(
+                [self.keys, mx.zeros((B, H, extra, dk), k_like.dtype)], axis=2)
+            self.values = mx.concatenate(
+                [self.values, mx.zeros((B, H, extra, dv), v_like.dtype)],
+                axis=2)
+
+    def append(self, k, v, reserve_total: int = 0) -> None:
+        L = k.shape[2]
+        self._reserve(max(L, reserve_total), k, v)
+        prev = self.offset
+        self.keys[..., prev:prev + L, :] = k
+        self.values[..., prev:prev + L, :] = v
+        self.offset = prev + L
+
+    def attend_kv(self, k, v):
+        if self.keys is None:
+            return k, v
+        B, p = k.shape[2], self.offset
+        self._reserve(0, k, v)
+        self.keys[..., p:p + B, :] = k
+        self.values[..., p:p + B, :] = v
+        return self.keys[..., :p + B, :], self.values[..., :p + B, :]
+
+
+class _LocalCtx:
+    """Fixed-size ring KV cache for a local (windowed) draft layer. Slots
+    [0..window) hold the sliding context; [window..window+block) hold the
+    temporary block keys during propose (zero concatenation)."""
+
+    def __init__(self, window: int, block: int):
+        self.window = window
+        self.block = block
+        self.reset()
+
+    def reset(self) -> None:
+        self.keys = None
+        self.values = None
+        self.n = 0
+        self.w_idx = 0
+
+    def append(self, k, v) -> None:
+        L, W = k.shape[2], self.window
+        if L >= W:
+            k, v = k[..., -W:, :], v[..., -W:, :]
+            L = W
+            self.n = self.w_idx = 0
+        if self.keys is None:
+            B, H, _, dk = k.shape
+            dv = v.shape[3]
+            self.keys = mx.zeros((B, H, W + self.block, dk), k.dtype)
+            self.values = mx.zeros((B, H, W + self.block, dv), v.dtype)
+        first = min(L, W - self.w_idx)
+        self.keys[..., self.w_idx:self.w_idx + first, :] = k[..., :first, :]
+        self.values[..., self.w_idx:self.w_idx + first, :] = v[..., :first, :]
+        if first < L:
+            rem = L - first
+            self.keys[..., :rem, :] = k[..., first:, :]
+            self.values[..., :rem, :] = v[..., first:, :]
+        self.w_idx = (self.w_idx + L) % W
+        self.n = min(self.n + L, W)
+
+    def attend_kv(self, k, v):
+        if self.keys is None:
+            return k, v
+        B, n = k.shape[2], self.n
+        self.keys[..., n:n + B, :] = k
+        self.values[..., n:n + B, :] = v
+        return self.keys[..., :n + B, :], self.values[..., :n + B, :]
+
+    def mask(self, p: int, B: int):
+        if self.keys is None or self.n + B <= self.window:
+            return None
+        n, w = self.n, self.w_idx
+        if n < self.window or w == 0:
+            kpos = mx.arange(p - n, p + B)
+        else:
+            kpos = mx.concatenate([
+                mx.arange(p - w, p),
+                mx.arange(p - n, p - w),
+                mx.arange(p, p + B)])
+        return (mx.arange(p, p + B)[:, None] - kpos[None]) < self.window
+
+
 class _Attention(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -87,8 +197,7 @@ class _Attention(nn.Module):
         k = self._rot(self._heads(self.k_proj(x), self.kv_heads), self.k_norm, start)
         v = self._heads(self.v_proj(x), self.kv_heads)
         if ctx is not None:
-            k = mx.concatenate([ctx[0], k], axis=2)
-            v = mx.concatenate([ctx[1], v], axis=2)
+            k, v = ctx.attend_kv(k, v)
         out = mx.fast.scaled_dot_product_attention(
             q, k, v, scale=self.dim ** -0.5, mask=mask)
         return self.o_proj(out.transpose(0, 2, 1, 3).reshape(x.shape[0],
@@ -162,11 +271,10 @@ class Inkling2Draft:
         self._lm_head = lm = model.lm_head
         self._cap, self._vocab = (text.final_logit_softcapping,
                                   text.unpadded_vocab_size)
-        # the candidates' rows of the target's output matrix, and the matrix
-        # that picks them: the target's own if quantized, else a 4-bit copy
-        self._rows_of = self._quantized_rows if isinstance(
-            lm, nn.QuantizedLinear) else (lambda ids: lm.weight[ids])
-        self._pick = lm if isinstance(lm, nn.QuantizedLinear) else (
+        # the matrix that picks candidates: the target's own if quantized,
+        # else a 4-bit copy (avoid binding self._quantized_rows on self: cycle)
+        self._quantized = isinstance(lm, nn.QuantizedLinear)
+        self._pick = lm if self._quantized else (
             nn.QuantizedLinear.from_linear(lm, group_size=64, bits=4))
         mx.eval(self._pick.parameters())
         weights = mx.load(str(root / "mtp.safetensors"))
@@ -184,8 +292,14 @@ class Inkling2Draft:
     # -- context -----------------------------------------------------------
     def reset(self) -> None:
         self.n = 0                     # committed positions in the context
-        self.ctx = [None] * len(self.head.layers)
+        self.ctx = [_LocalCtx(self.window, self.block) if s in self.local
+                    else _GlobalCtx(self.block)
+                    for s in range(len(self.head.layers))]
         self.last = None               # the last position's taps
+
+    def _ctx_arrays(self) -> list:
+        return [x for c in self.ctx if c.keys is not None
+                for x in (c.keys, c.values)]
 
     def _mix(self, rows, stage: int, norm):
         """[1, n, taps x h] -> stage `stage`'s normed mix of the taps."""
@@ -194,28 +308,40 @@ class Inkling2Draft:
         mix = (taps.astype(mx.float32) * a[:, None]).sum(axis=2)
         return _norm(mix, norm.weight, self.eps).astype(mx.bfloat16)
 
-    def prime_pairs(self, hidden, next_ids=None) -> None:
+    def prime_pairs(self, hidden, next_ids=None, eval_now: bool = True) -> None:
         """Context rows of the next committed positions (a prefill chunk's
-        go in by parts: a part's mixes are float32 copies of its taps)."""
+        go in by parts: a part's mixes are float32 copies of its taps).
+        Local layers skip positions older than their sliding window."""
         if hidden is None or not hidden.shape[1]:
             return
-        for a in range(0, hidden.shape[1], _PART):
+        total = hidden.shape[1]
+        loc_skip = max(0, total - self.window)
+        if total >= self.window:
+            for s in self.local:
+                self.ctx[s].reset()
+        for a in range(0, total, _PART):
             part = hidden[:, a:a + _PART]
-            new = []
+            plen = part.shape[1]
+            rem = total - a
             for s, layer in enumerate(self.head.layers):
-                k, v = layer.self_attn.context(
-                    self._mix(part, s, layer.dflare_norm), self.n)
-                if self.ctx[s] is not None:
-                    k = mx.concatenate([self.ctx[s][0], k], axis=2)
-                    v = mx.concatenate([self.ctx[s][1], v], axis=2)
                 if s in self.local:
-                    k, v = k[:, :, -self.window:], v[:, :, -self.window:]
-                new.append((k, v))
-            self.ctx = new
-            self.n += part.shape[1]
-            mx.eval(self.ctx)
+                    if a + plen <= loc_skip:
+                        continue
+                    cut = max(0, loc_skip - a)
+                    sub = part[:, cut:] if cut else part
+                    k, v = layer.self_attn.context(
+                        self._mix(sub, s, layer.dflare_norm), self.n + cut)
+                    self.ctx[s].append(k, v)
+                else:
+                    k, v = layer.self_attn.context(
+                        self._mix(part, s, layer.dflare_norm), self.n)
+                    self.ctx[s].append(k, v, reserve_total=rem)
+            self.n += plen
+            if eval_now or total > _PART:
+                mx.eval(self._ctx_arrays())
         self.last = hidden[:, -1:]
-        mx.eval(self.last)
+        if eval_now:
+            mx.eval(self.last)
 
     # -- proposing ---------------------------------------------------------
     def _block(self, anchor: int):
@@ -227,15 +353,14 @@ class Inkling2Draft:
                              (1, B - 1, self.h))], axis=1)
         res = x.astype(mx.float32)
         x = _norm(res, head.layers[0].input_layernorm.weight, self.eps)
+        # All local layers share the same window geometry; build the mask once
+        local_mask = None
+        for s in self.local:
+            local_mask = self.ctx[s].mask(p, B)
+            break
         for s, layer in enumerate(head.layers):
-            ctx, mask = self.ctx[s], None
-            if s in self.local and ctx is not None \
-                    and ctx[0].shape[2] + B > self.window:
-                # row i (position p + i) sees keys less than a window back
-                n = ctx[0].shape[2]
-                kpos = mx.concatenate([mx.arange(p - n, p), mx.arange(p, p + B)])
-                mask = (mx.arange(p, p + B)[:, None] - kpos[None]) < self.window
-            a = layer.self_attn(x.astype(mx.bfloat16), ctx, p, mask)
+            mask = local_mask if s in self.local else None
+            a = layer.self_attn(x.astype(mx.bfloat16), self.ctx[s], p, mask)
             res = res.astype(mx.bfloat16).astype(mx.float32) + a.astype(mx.float32)
             x = _norm(res, layer.post_attention_layernorm.weight, self.eps)
             m = layer.mlp(x.astype(mx.bfloat16))
@@ -262,7 +387,8 @@ class Inkling2Draft:
         if pairs:
             rows = [h for h, _ in pairs if h is not None]
             if rows:
-                self.prime_pairs(mx.concatenate(rows, axis=1))
+                self.prime_pairs(mx.concatenate(rows, axis=1),
+                                 eval_now=(depth <= 0))
         if not pairs or depth <= 0 or self.last is None:
             return [], []
         anchor = int(pairs[-1][1])
@@ -280,7 +406,8 @@ class Inkling2Draft:
         cand = mx.argpartition(-base, CANDIDATES - 1, axis=-1)[:, :CANDIDATES]
         rest = mx.logsumexp(mx.put_along_axis(
             base, cand, mx.array(-mx.inf, dtype=base.dtype), axis=-1), axis=-1)
-        w = self._rows_of(cand)                       # [depth, C, h]
+        w = (self._quantized_rows(cand) if self._quantized
+             else self._lm_head.weight[cand])         # [depth, C, h]
         for i in range(1, depth + 1):
             row = rows[:, i]
             z = mk.rnn_proj(mx.concatenate(
@@ -302,5 +429,5 @@ class Inkling2Draft:
             toks.append(prev)
             probs.append(mx.exp(top - m) / (mx.exp(lg - m).sum()
                                             + mx.exp(rest[i - 1] - m)))
-        mx.eval(toks, probs)
+        mx.eval(toks, probs, self.last, self._ctx_arrays())
         return ([int(t.item()) for t in toks], [float(p.item()) for p in probs])
