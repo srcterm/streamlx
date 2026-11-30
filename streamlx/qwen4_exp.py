@@ -23,7 +23,6 @@ finish() runs the MoE and the inject, both with the block's own modules.
 """
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import threading
@@ -44,8 +43,15 @@ from mlx_vlm.models.qwen4_exp.ple_storage import (
     build_quantized_ple_manifest,
 )
 
-from .pipeline_adapters import StandardMoEAdapter, _find_switch, token_ids
+from .pipeline_adapters import (
+    StandardMoEAdapter,
+    VlmTextModel,
+    _find_switch,
+    patched_attrs,
+    token_ids,
+)
 from .reader import open_nocache
+from .stindex import read_config, read_weight_map
 
 
 def _route(blk, x):
@@ -225,11 +231,9 @@ def _ple_ahead(layers, ids, cache) -> None:
         rows = getattr(getattr(table, "table", table), "_read_rows", None)
         if not isinstance(rows, _PreadRows):
             continue
-        emb.ngram_embedding = rec = _RowIds()
-        try:
+        rec = _RowIds()
+        with patched_attrs((emb, "ngram_embedding", rec)):
             emb(ids, _Context(None if cache is None else cache[i]))
-        finally:
-            emb.ngram_embedding = table
         if rec.ids is not None:
             pending.append((rows, rec.ids))
     if pending:
@@ -250,8 +254,7 @@ class _ScaledRows:
 
 def _ple_rows(lm, root: Path) -> None:
     """The PLE stores' row reads (_PreadRows) and the oQ table scale."""
-    wmap = json.loads((root / "model.safetensors.index.json").read_text())[
-        "weight_map"]
+    wmap = read_weight_map(root)
     for i, layer in _ple_layers(lm.model.layers):
         emb = layer.ple.ple_embedding
         store = emb.ngram_embedding
@@ -266,17 +269,14 @@ def _ple_rows(lm, root: Path) -> None:
             emb.ngram_embedding = _ScaledRows(store, scale)
 
 
-class Qwen4ExpText(nn.Module):
+class Qwen4ExpText(VlmTextModel):
     """mlx-vlm's qwen4_exp language model as an mlx-lm-shaped text model."""
 
     def __init__(self, lm):
-        super().__init__()
-        self.language_model = lm
-        self.model_type = "qwen4_exp"
-        self.args = SimpleNamespace(model_type="qwen4_exp", **{
-            k: getattr(lm.args, k)
-            for k in ("hidden_size", "num_hidden_layers", "vocab_size",
-                      "num_experts_per_tok", "num_experts")})
+        super().__init__(
+            lm, "qwen4_exp", lm.args,
+            ("hidden_size", "num_hidden_layers", "vocab_size",
+             "num_experts_per_tok", "num_experts"))
         object.__setattr__(self, "_ple", _ple_layers(self.layers))
 
     def close(self) -> None:
@@ -291,17 +291,11 @@ class Qwen4ExpText(nn.Module):
     def layers(self):
         return self.language_model.model.layers
 
-    def make_cache(self):
-        return self.language_model.make_cache()
-
     def forward(self, inputs, cache=None, **kw):
         """The language model's forward, its PLE rows read from the start."""
         if getattr(inputs, "ndim", 0) == 2 and self._ple:
             _ple_ahead(self._ple, inputs, cache)
         return self.language_model(inputs, cache=cache, **kw)
-
-    def __call__(self, inputs, cache=None, **kw):
-        return self.forward(inputs, cache, **kw).logits
 
 
 def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
@@ -310,7 +304,7 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
     from mlx_lm.tokenizer_utils import load as load_tokenizer
 
     root = Path(model_dir)
-    cfg = json.loads((root / "config.json").read_text())
+    cfg = read_config(root)
     orig = vu.load_config
     with tempfile.TemporaryDirectory(prefix="streamlx-ple-") as tmp:
         manifest = Path(tmp) / "ple-store.json"
@@ -324,12 +318,9 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
             out.update(model_config or {})
             return out
 
-        vu.load_config = load_config
-        try:
+        with patched_attrs((vu, "load_config", load_config)):
             # strict=False only for the vision encoder this text model drops
             vlm = vu.load_model(root, lazy=True, strict=False)
-        finally:
-            vu.load_config = orig
     lm = vlm.language_model
     lm._supports_batch_invariant_decode = lambda: False
     text = Qwen4ExpText(lm)
@@ -352,9 +343,8 @@ def load_head(model_dir, model):
     )
 
     root = Path(model_dir)
-    cfg = json.loads((root / "config.json").read_text())
-    wmap = json.loads((root / "model.safetensors.index.json").read_text())[
-        "weight_map"]
+    cfg = read_config(root)
+    wmap = read_weight_map(root)
     keys = [k for k in wmap if k.startswith("mtp.")]
     weights = {}
     for shard in {wmap[k] for k in keys}:

@@ -44,7 +44,14 @@ from types import SimpleNamespace
 import mlx.core as mx
 
 from .pipeline import snapshot_cache
-from .pipeline_adapters import StandardMoEAdapter, capture_layer_outputs, token_ids
+from .pipeline_adapters import (
+    LayerView,
+    StandardMoEAdapter,
+    capture_layer_outputs,
+    patched_attrs,
+    token_ids,
+)
+from .stindex import read_config
 
 _LAYER = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _ROOT = "model.language_model."
@@ -167,35 +174,20 @@ def is_oq_export(cfg: dict) -> bool:
 
 def load_inkling2(model_dir, tokenizer_config=None, model_config=None):
     """load_streaming_model's loader for an oQ export of Inkling 2."""
-    import json
-    from pathlib import Path
-
     import mlx_lm.models.inkling2 as ink
     from mlx_lm import load
 
-    cfg = json.loads((Path(model_dir) / "config.json").read_text())
-    text = cfg["text_config"]
+    text = read_config(model_dir)["text_config"]
     sanitize = ink.Model.sanitize
 
     def oq_sanitize(self, weights):
         return sanitize(self, from_oq_export(weights, text))
 
-    ink.Model.sanitize = oq_sanitize
-    try:
+    with patched_attrs((ink.Model, "sanitize", oq_sanitize)):
         return load(str(model_dir), lazy=True,
                     tokenizer_config=tokenizer_config or {},
                     model_config={"vision_config": None,
                                   **(model_config or {})})
-    finally:
-        ink.Model.sanitize = sanitize
-
-
-class _View:
-    """Layer `layer`'s entry of the prompt cache (its KV cache and its four
-    convolution states), as the pipeline's cache handle."""
-
-    def __init__(self, entry, layer: int):
-        self.entry, self.layer = entry, layer
 
 
 class Inkling2Adapter(StandardMoEAdapter):
@@ -248,7 +240,7 @@ class Inkling2Adapter(StandardMoEAdapter):
 
     # -- cache handles -----------------------------------------------------
     def views(self, cache):
-        return [_View(c, i) for i, c in enumerate(cache)]
+        return [LayerView(c, i) for i, c in enumerate(cache)]
 
     def offset(self, views) -> int:
         return int(views[0].entry[0].offset)

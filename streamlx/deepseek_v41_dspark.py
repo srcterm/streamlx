@@ -24,7 +24,6 @@ resident (~0.8 GiB). Reads an oQ export's layout and quantization record.
 from __future__ import annotations
 
 import copy
-import json
 import re
 from pathlib import Path
 
@@ -41,7 +40,7 @@ from mlx_vlm.models.deepseek_v41.language import (
 from .integrate import _wrap
 from .pool import StreamingSwitchMLP
 from .stindex import DS_PROJ as _W
-from .stindex import default_group_size
+from .stindex import default_group_size, read_config, read_weight_map
 
 _HEADS = ("main_proj", "main_norm", "norm", "markov_head", "confidence_head")
 
@@ -138,7 +137,7 @@ class V41DSpark:
         self.lm = model.language_model
         cfg = self.lm.config
         root = Path(model_dir)
-        raw = json.loads((root / "config.json").read_text())
+        raw = read_config(root)
         spec = (raw.get("omlx_deepseek_v41") or {}).get("quantized_modules")
         if not spec:
             raise ValueError(f"{model_dir}: no oQ quantization record, the "
@@ -169,7 +168,7 @@ class V41DSpark:
         self.reset()
 
     def _load(self, root: Path, spec: dict) -> None:
-        wmap = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        wmap = read_weight_map(root)
         per_stage = [{} for _ in self.stages]
         shards = {}
 

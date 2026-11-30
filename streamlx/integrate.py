@@ -876,6 +876,30 @@ def _wrap(layer, mlp, pool) -> None:
     setattr(mlp, name, StreamingSwitchGLU(pool))
 
 
+def _wrap_moe_layers(model, model_dir: str, slots_for, *,
+                     index: SafetensorsIndex, reader: ExpertReader,
+                     min_slots: int | None = None,
+                     require: bool = True) -> dict[int, StreamingSwitchMLP]:
+    """Wrap every MoE layer in `model` with a StreamingSwitchMLP, link
+    next-layer prefill read-ahead, and record looped layer visits."""
+    pools: dict[int, StreamingSwitchMLP] = {}
+    for i, layer in enumerate(model.layers):
+        mlp = _moe_block(layer)
+        if mlp is None:
+            continue
+        pool = StreamingSwitchMLP(model_dir, i, slots_for(i), index=index,
+                                  reader=reader)
+        _wrap(layer, mlp, pool)
+        if min_slots is not None:
+            pool.min_slots = min(min_slots, pool.n_experts)
+        pools[i] = pool
+    if require and not pools:
+        raise RuntimeError("no MoE layers found to wrap")
+    _link_next_layers(model, pools)
+    _set_visits(model, pools)
+    return pools
+
+
 def install_streaming(model, model_dir: str, n_slots: int):
     """Swap every MoE layer's switch_mlp for a streaming wrapper.
 
@@ -883,19 +907,8 @@ def install_streaming(model, model_dir: str, n_slots: int):
     """
     index = SafetensorsIndex(model_dir)
     reader = ExpertReader(index)
-    pools: dict[int, StreamingSwitchMLP] = {}
-    for i, layer in enumerate(model.layers):
-        mlp = _moe_block(layer)
-        if mlp is None:
-            continue
-        pool = StreamingSwitchMLP(model_dir, i, n_slots, index=index,
-                                  reader=reader)
-        _wrap(layer, mlp, pool)
-        pools[i] = pool
-    if not pools:
-        raise RuntimeError("no MoE layers found to wrap")
-    _link_next_layers(model, pools)
-    _set_visits(model, pools)
+    pools = _wrap_moe_layers(model, model_dir, lambda _i: n_slots,
+                             index=index, reader=reader)
     _fuse_visits(model)
     return pools, reader
 
@@ -959,13 +972,12 @@ def _vlm_export_shim(model_dir: str) -> dict | None:
     that strips the prefix from the weights unless the mlx-lm class wraps a
     language_model itself (the qwen3_5 family), which takes them as they
     are. None/no-op for native exports."""
-    import json
-    from pathlib import Path
+    from .stindex import read_config, read_weight_map
 
-    idx = Path(model_dir) / "model.safetensors.index.json"
-    if not idx.exists():
+    try:
+        wm = read_weight_map(model_dir)
+    except (OSError, KeyError, ValueError):
         return None
-    wm = json.loads(idx.read_text())["weight_map"]
     if not wm or not all(k.startswith("language_model.") for k in wm):
         return None
 
@@ -977,7 +989,7 @@ def _vlm_export_shim(model_dir: str) -> dict | None:
         return k.removeprefix("language_model.").replace(
             ".mlp.gate.proj.", ".mlp.gate.")
 
-    cfg = json.loads((Path(model_dir) / "config.json").read_text())
+    cfg = read_config(model_dir)
     model_cls, _ = _u._get_classes(config=cfg)
     if not getattr(model_cls, "_streamlx_vlm_sanitize", False):
         prev = getattr(model_cls, "sanitize", None)
@@ -1002,11 +1014,10 @@ def _vlm_export_shim(model_dir: str) -> dict | None:
 
 def _routed_topk(model_dir: str, default: int = 8) -> int:
     """The checkpoint's num_experts_per_tok (top level or text_config)."""
-    import json
-    from pathlib import Path
+    from .stindex import read_config
 
     try:
-        cfg = json.loads((Path(model_dir) / "config.json").read_text())
+        cfg = read_config(model_dir)
     except (OSError, ValueError):
         return default
     for c in (cfg, cfg.get("text_config") or {}):
@@ -1022,11 +1033,10 @@ def _checkpoint_loader(model_dir: str):
     Also for an oQ export of Inkling 2, which mlx-lm runs under its own layout.
     Raises ImportError, naming what to install, when the model's code is not
     installed."""
-    import json
-    from pathlib import Path
+    from .stindex import read_config
 
     try:
-        cfg = json.loads((Path(model_dir) / "config.json").read_text())
+        cfg = read_config(model_dir)
     except (OSError, ValueError):
         return None
     if (cfg.get("model_type") == "deepseek_v41"
@@ -1125,16 +1135,9 @@ def load_streaming_model(model_dir: str, budget_bytes: int,
              for i in moe_layers}
     first = split_slots(budget_bytes, {i: (bpe[i], n_exp[i], min(k, n_exp[i]))
                                        for i in moe_layers})
-    pools: dict[int, StreamingSwitchMLP] = {}
-    for i in moe_layers:
-        slots = max(k, first[i])
-        pool = StreamingSwitchMLP(model_dir, i, slots, index=index,
-                                  reader=reader)
-        _wrap(model.layers[i], _moe_block(model.layers[i]), pool)
-        pool.min_slots = min(k, pool.n_experts)
-        pools[i] = pool
-    _link_next_layers(model, pools)
-    _set_visits(model, pools)
+    pools = _wrap_moe_layers(model, model_dir, lambda i: max(k, first[i]),
+                             index=index, reader=reader, min_slots=k,
+                             require=False)
     # the trunk: the experts' modules were replaced before any eval and
     # never materialize
     mx.eval(model.parameters())

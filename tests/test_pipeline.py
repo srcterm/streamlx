@@ -1100,6 +1100,29 @@ class Controllers(unittest.TestCase):
         kc.reset_times()
         self.assertEqual(kc.t_step, {})
 
+    def test_vlm_drafter_pending_trim_and_patched_attrs(self):
+        from streamlx.pipeline_adapters import VlmDrafter, patched_attrs
+
+        d = object.__new__(VlmDrafter)
+        d._keep = 5
+        d.pending = []
+        a = mx.arange(3).reshape(1, 3, 1)
+        b = mx.arange(3, 7).reshape(1, 4, 1)
+        c = mx.arange(7, 9).reshape(1, 2, 1)
+        for h in (a, b, c):
+            d.prime_pairs(h)
+        # Kept without chaining lazy concatenations: last 5 elements are 4..8
+        cat = mx.concatenate(d.pending, axis=1).reshape(-1).tolist()
+        self.assertEqual(cat, [4, 5, 6, 7, 8])
+        self.assertGreaterEqual(len(d.pending), 2)
+
+        box = SimpleNamespace(x=1, y=2)
+        with self.assertRaises(RuntimeError):
+            with patched_attrs((box, "x", 10), (box, "y", 20)):
+                self.assertEqual((box.x, box.y), (10, 20))
+                raise RuntimeError("boom")
+        self.assertEqual((box.x, box.y), (1, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,6 +101,25 @@ class CheckpointFiles(unittest.TestCase):
             self.assertEqual(l2["gate_up_proj"]["weight"].dtype, "U32")
             self.assertEqual(l2["gate_up_proj"]["scales"].dtype, "U8")
 
+    def test_cached_config_and_weight_map_invalidate_on_change(self):
+        import json
+        import tempfile
+
+        from streamlx.stindex import read_config, read_weight_map
+
+        with tempfile.TemporaryDirectory(prefix="streamlx-cfg-") as tmp:
+            root = Path(tmp)
+            cfg_p = root / "config.json"
+            idx_p = root / "model.safetensors.index.json"
+            cfg_p.write_text(json.dumps({"model_type": "a"}))
+            idx_p.write_text(json.dumps({"weight_map": {"k1": "s1"}}))
+            c1 = read_config(root)
+            self.assertIs(read_config(root), c1)
+            self.assertEqual(read_weight_map(root), {"k1": "s1"})
+            # Updating file size/mtime invalidates cache immediately
+            cfg_p.write_text(json.dumps({"model_type": "b", "extra": 1}))
+            self.assertEqual(read_config(root)["model_type"], "b")
+
 
 if __name__ == "__main__":
     unittest.main()
