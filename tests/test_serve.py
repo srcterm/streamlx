@@ -233,6 +233,7 @@ class CacheGrowth(unittest.TestCase):
         self.assertLess(gov.slope, 1.5 * 2 * rows(1).nbytes)
 
     def test_prefill_prompt_primes_per_chunk_and_matches_stock(self):
+        from streamlx.pipeline_adapters import greedy
         from streamlx.session import prefill_prompt
 
         ck = toy.Checkpoint()
@@ -287,6 +288,14 @@ class CacheGrowth(unittest.TestCase):
         self.assertEqual([n for n, _ in primed], [7, 4])
         self.assertEqual([t for _, ts in primed for t in ts], prompt[1:])
 
+        # Early stop from after_chunk with eval_last=True still returns the
+        # greedy next token at the stop position.
+        want_at_4 = int(greedy(ck.ref(mx.array([prompt[:4]]))[0, -1]).item())
+        done_early, tok_early, _ = prefill_prompt(
+            m, make_prompt_cache(m), prompt, [4, 4, 4],
+            eval_last=True, after_chunk=lambda *_a: [])
+        self.assertEqual((done_early, tok_early), (4, want_at_4))
+
         with self.assertRaises(ValueError):
             prefill_prompt(m, make_prompt_cache(m), prompt, [0])
         with self.assertRaises(ValueError):
@@ -331,6 +340,69 @@ class CacheGrowth(unittest.TestCase):
             sess = session.load_session("/fake/model", 2**30, draft_head="auto")
         self.assertIsNone(sess.drafter)
         self.assertEqual(sess.draft_k, 0)
+
+    def test_load_failure_preserves_auto_budget(self):
+        from unittest import mock
+
+        from streamlx import session
+
+        G = 2**30
+        gov = serve.MemoryGovernor(memory_bytes=28 * G, budget_bytes=None,
+                                   mlx_cache_bytes=2 * G)
+        prov = object.__new__(serve.StreamingModelProvider)
+        prov.cli_args = types.SimpleNamespace(
+            use_default_chat_template=False, chat_template_args={})
+        prov.model = prov.tokenizer = prov.model_key = None
+
+        closed = []
+        load_budgets = []
+        resize_targets = []
+
+        def fake_load(model_dir, initial_budget_bytes, **_kw):
+            load_budgets.append(initial_budget_bytes)
+            pool = types.SimpleNamespace(n_slots=4, n_experts=8)
+            tok = types.SimpleNamespace(chat_template=None,
+                                        default_chat_template=None)
+            return session.StreamingSession(
+                model=types.SimpleNamespace(close=lambda: closed.append("m")),
+                tokenizer=tok, pools={0: pool},
+                reader=types.SimpleNamespace(close=lambda: closed.append("r")),
+                drafter=None, adapter=None, draft_k=0)
+
+        def fake_resize(_pools, target):
+            resize_targets.append(target)
+            if len(resize_targets) == 1:
+                raise RuntimeError("resize oom")
+            return int(target)
+
+        old_gov = serve._GOV
+        old_state = dict(serve._STATE)
+        serve._GOV = gov
+        try:
+            with mock.patch.object(serve, "load_session",
+                                   side_effect=fake_load), \
+                    mock.patch.object(serve, "budget_within",
+                                      return_value=24 * G), \
+                    mock.patch.object(serve, "resize_pools",
+                                      side_effect=fake_resize), \
+                    mock.patch.object(serve.chat_formats, "reply_framing",
+                                      return_value=False), \
+                    mock.patch.object(serve.chat_formats, "generation_suffix",
+                                      return_value=[]):
+                with self.assertRaises(RuntimeError):
+                    prov._load("/fake/model")
+                # Failed resize closed session and kept automatic mode intact
+                self.assertEqual(closed, ["m", "r"])
+                self.assertIsNone(gov.budget_bytes)
+                # Retry starts at 1 GiB and requests 20 GiB again (not 24 GiB)
+                prov._load("/fake/model")
+                self.assertEqual(load_budgets, [1 * G, 1 * G])
+                self.assertEqual(resize_targets, [20 * G, 20 * G])
+                self.assertEqual(gov.budget_bytes, 24 * G)
+        finally:
+            serve._GOV = old_gov
+            serve._STATE.clear()
+            serve._STATE.update(old_state)
 
     def test_pipelined_ignores_progress_callback_return_value(self):
         ck = toy.Checkpoint()

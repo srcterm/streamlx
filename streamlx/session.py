@@ -136,7 +136,9 @@ def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
                 logits, rows = adapter.forward_taps(chunk, cache)
         if before_eval is not None:
             before_eval(cache)
-        tok_mx = greedy(logits[0, -1]) if (eval_last and is_last) else None
+        tok_mx = (greedy(logits[0, -1])
+                  if (eval_last and (is_last or after_chunk is not None))
+                  else None)
         eval_items = [[c.state for c in cache]]
         if rows is not None:
             eval_items.append(rows)
