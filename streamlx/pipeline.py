@@ -518,12 +518,12 @@ class PipelinedDecoder:
         if direct:
             try:
                 reqs = pool.slot_requests(direct)
+                rd = _Read(self.ex.submit(self._read, l, self.reader.read_into,
+                                          reqs), direct, slots=True)
+                held.update(dict.fromkeys(direct, rd))
             except BaseException:
                 pool.forget(direct)        # slots given, nothing read
                 raise
-            rd = _Read(self.ex.submit(self._read, l, self.reader.read_into,
-                                      reqs), direct, slots=True)
-            held.update(dict.fromkeys(direct, rd))
         if len(direct) < len(new):
             rest = [e for e in new if e not in pool.id2slot]
             rd = _Read(self.ex.submit(self._read, l,
@@ -731,6 +731,8 @@ class PipelinedDecoder:
                         self.pools[l].forget(rd.ids)
 
     def _step(self, toks: list[int], offset: int):
+        if self.ex is None:
+            raise RuntimeError("PipelinedDecoder is closed")
         K, n = len(toks), self.n_layers
         self._reads, self._used, self._fin = {}, {}, {}
         self._ranked, self._io = set(), deque()

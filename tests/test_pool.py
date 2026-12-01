@@ -696,6 +696,100 @@ class Keepalive(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_qwen_ple_hardening_and_module_tree(self):
+        import importlib.util
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("mlx_vlm") is None:
+            self.skipTest("needs mlx-vlm")
+        import mlx.nn as nn
+        import numpy as np
+        from mlx.utils import tree_reduce
+        from streamlx.qwen4_exp import Qwen4ExpText, _PreadRows
+
+        # 1) Partial __init__ failure closes already-opened shard fds
+        data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data.tobytes())
+            path = f.name
+        try:
+            a1 = SimpleNamespace(filename=path, offset=0, shape=(16, 8),
+                                 dtype=np.dtype(np.uint16))
+            a2 = SimpleNamespace(filename=path + ".missing", offset=0,
+                                 shape=(16, 8), dtype=np.dtype(np.uint16))
+            bad_store = SimpleNamespace(_tensor_names=["w"],
+                                        _shards=[(0, 16, {"w": a1}),
+                                                 (16, 32, {"w": a2})])
+            fds0 = set(os.listdir("/dev/fd"))
+            with self.assertRaises(OSError):
+                _PreadRows(bad_store, workers=2)
+            self.assertEqual(set(os.listdir("/dev/fd")) - fds0, set())
+
+            # 2) Partial os.preadv (4 B at a time) loops and reads full rows;
+            #    partial submit failure still clears _inflight via _forget
+            good_store = SimpleNamespace(_tensor_names=["w"],
+                                         _shards=[(0, 16, {"w": a1})])
+            rows = _PreadRows(good_store, workers=2)
+            try:
+                real_preadv = os.preadv
+
+                def short_preadv(fd, bufs, off):
+                    b = bufs[0]
+                    return real_preadv(fd, [b[:min(4, len(b))]], off)
+
+                with mock.patch("streamlx.qwen4_exp.os.preadv",
+                                side_effect=short_preadv):
+                    got = rows([0, 5, 15])
+                np.testing.assert_array_equal(got[0], data[[0, 5, 15]])
+
+                real_submit = rows._ex.submit
+                calls = [0]
+
+                def fail_second(*a, **kw):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        raise RuntimeError("submit fail")
+                    return real_submit(*a, **kw)
+
+                with mock.patch.object(rows._ex, "submit",
+                                       side_effect=fail_second):
+                    with self.assertRaises(RuntimeError):
+                        rows(list(range(16)))
+                rows.close()
+                self.assertEqual(rows._inflight, set())
+            finally:
+                rows.close()
+        finally:
+            os.unlink(path)
+
+        # 3) Qwen4ExpText._ple bypasses nn.Module dict (no double-counting)
+        class _DummyLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ple = nn.Linear(4, 4)
+
+        class _DummyLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = SimpleNamespace(layers=[_DummyLayer()])
+                self.layers = self.model.layers
+                self.args = SimpleNamespace(
+                    hidden_size=4, num_hidden_layers=1, vocab_size=8,
+                    num_experts_per_tok=1, num_experts=2)
+
+        lm = _DummyLM()
+        lm_bytes = tree_reduce(
+            lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc,
+            lm, 0)
+        text = Qwen4ExpText(lm)
+        self.assertNotIn("_ple", text.children())
+        text_bytes = tree_reduce(
+            lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc,
+            text, 0)
+        self.assertEqual(text_bytes, lm_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,8 +228,9 @@ def _fit_pools(target: float, why: str) -> None:
     target = min(target, _CFG["budget_bytes"])
     every = sum(p.n_experts * p.expert_bytes for p in pools.values())
     whole = have < every <= target
+    sliced = any(p._sliced for p in pools.values())
     if not pools or not (have - target >= _HYST or target - have >= _GROW
-                         or whole):
+                         or whole or sliced):
         return
     t0 = time.perf_counter()
     got = resize_pools(pools, max(target, 0))

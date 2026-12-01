@@ -686,13 +686,27 @@ class CopiedDrafts(unittest.TestCase):
             lk.push(t)
         self.assertEqual(lk.propose(2), [4, 5])
 
-        # Decoder close() is idempotent
+        # Decoder close() is idempotent; closed step() and failed submit()
+        # never leave claimed pool slots stuck as resident.
         m, pools = self.ck.streaming(8)
-        dec = PipelinedDecoder(adapter_for(m, None), pools, [], k_max=2,
+        ad = adapter_for(m, None)
+        cache = make_prompt_cache(m)
+        mx.eval(m(mx.array([PROMPT]), cache=cache))
+        for p in pools.values():
+            p.forget(list(p.id2slot))
+        dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=2,
                                adaptive=False, self_gate=False)
+        with mock.patch.object(dec.ex, "submit",
+                               side_effect=RuntimeError("submit boom")):
+            with self.assertRaises(RuntimeError):
+                dec.step([1], len(PROMPT))
+        self.assertTrue(all(not p.id2slot for p in pools.values()))
         dec.close()
         dec.close()
         self.assertIsNone(dec.ex)
+        with self.assertRaises(RuntimeError):
+            dec.step([1], len(PROMPT))
+        self.assertTrue(all(not p.id2slot for p in pools.values()))
 
     def _decode(self, context, head=_MuteHead, plain=False, held=False, **kw):
         """(decoder, the head's first row, context(seq)) on the toy streamed,

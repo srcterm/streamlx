@@ -79,17 +79,25 @@ class _PreadRows:
                                                 thread_name_prefix="ple-rows")
         self.workers = workers
         fds, self.starts, self.parts = {}, [], []
-        for start, _end, arrays in store._shards:
-            parts = []
-            for name in store._tensor_names:
-                a = arrays[name]
-                fd = fds.get(a.filename)
-                if fd is None:
-                    fd = fds[a.filename] = open_nocache(a.filename)
-                parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
-                              a.dtype))
-            self.starts.append(start)
-            self.parts.append(parts)
+        try:
+            for start, _end, arrays in store._shards:
+                parts = []
+                for name in store._tensor_names:
+                    a = arrays[name]
+                    fd = fds.get(a.filename)
+                    if fd is None:
+                        fd = fds[a.filename] = open_nocache(a.filename)
+                    parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
+                                  a.dtype))
+                self.starts.append(start)
+                self.parts.append(parts)
+        except BaseException:
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
         self.starts = np.array(self.starts)
         self.cols = [arrays[name].shape[1] for name in store._tensor_names]
         self._fds = list(fds.values())
@@ -125,23 +133,30 @@ class _PreadRows:
         def read(lo, hi):
             for i in range(lo, hi):
                 for out, (fd, off, n, _dt) in zip(outs, self.parts[shard[i]]):
-                    got = os.preadv(fd, [out[i]], off + local[i] * n)
-                    if got != n:
-                        raise OSError(f"short PLE read {got}/{n}")
+                    view = memoryview(out[i]).cast("B")
+                    base = off + local[i] * n
+                    pos = 0
+                    while pos < n:
+                        got = os.preadv(fd, [view[pos:]], base + pos)
+                        if got <= 0:
+                            raise OSError(f"short PLE read {pos}/{n}")
+                        pos += got
 
         step = max(1, -(-ids.size // (4 * self.workers)))
         futs = []
-        with self._lock:
-            if self._closed:
-                raise ValueError("I/O operation on closed PLE reader")
-            try:
-                for lo in range(0, ids.size, step):
-                    futs.append(self._ex.submit(read, lo,
-                                                min(ids.size, lo + step)))
-            finally:
-                self._inflight.update(futs)
-        for f in futs:
-            f.add_done_callback(self._forget)
+        try:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("I/O operation on closed PLE reader")
+                try:
+                    for lo in range(0, ids.size, step):
+                        futs.append(self._ex.submit(
+                            read, lo, min(ids.size, lo + step)))
+                finally:
+                    self._inflight.update(futs)
+        finally:
+            for f in futs:
+                f.add_done_callback(self._forget)
         return outs, futs
 
     def ahead(self, row_ids) -> None:
@@ -262,7 +277,7 @@ class Qwen4ExpText(nn.Module):
             k: getattr(lm.args, k)
             for k in ("hidden_size", "num_hidden_layers", "vocab_size",
                       "num_experts_per_tok", "num_experts")})
-        self._ple = _ple_layers(self.layers)
+        object.__setattr__(self, "_ple", _ple_layers(self.layers))
 
     def close(self) -> None:
         """Close file descriptors opened by any offloaded PLE row readers."""
@@ -317,10 +332,15 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
             vu.load_config = orig
     lm = vlm.language_model
     lm._supports_batch_invariant_decode = lambda: False
-    _ple_rows(lm, root)
-    tok = load_tokenizer(root, tokenizer_config_extra=tokenizer_config or {},
-                         eos_token_ids=cfg.get("eos_token_id"))
-    return Qwen4ExpText(lm), tok
+    text = Qwen4ExpText(lm)
+    try:
+        _ple_rows(lm, root)
+        tok = load_tokenizer(root, tokenizer_config_extra=tokenizer_config or {},
+                             eos_token_ids=cfg.get("eos_token_id"))
+    except BaseException:
+        text.close()
+        raise
+    return text, tok
 
 
 def load_head(model_dir, model):

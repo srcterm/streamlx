@@ -844,15 +844,30 @@ class PagedPromptCache:
                 return key
         mx.eval([v for c in cache for _, v in tree_flatten(c.state)
                  if isinstance(v, mx.array)])
-        pending: list = []
-        layers = [_store(c, f"{i}.", start, end, pending)
-                  for i, c in enumerate(cache)]
-        if pending:
-            mx.eval(*(arr for _, _, arr, _ in pending))
         host = {"tokens": ("I32", a[start:end].copy(), None)}
-        for name, tag, arr, axis in pending:
-            host[name] = (tag, np.array(arr), axis)
-        pending.clear()
+        layers, pending, pending_bytes = [], [], 0
+        batch_cap = 64 * 2**20
+
+        def flush():
+            nonlocal pending_bytes
+            if not pending:
+                return
+            mx.eval(*(arr for _, _, arr, _ in pending))
+            for j in range(len(pending)):
+                name, tag, arr, axis = pending[j]
+                pending[j] = None
+                host[name] = (tag, np.array(arr), axis)
+            pending.clear()
+            pending_bytes = 0
+
+        for i, c in enumerate(cache):
+            at = len(pending)
+            layers.append(_store(c, f"{i}.", start, end, pending))
+            for _, _, arr, _ in pending[at:]:
+                pending_bytes += arr.nbytes
+            if pending_bytes >= batch_cap:
+                flush()
+        flush()
         if self._sliced_only is None:
             self._sliced_only = all(x["sliced"] for x in layers)
         meta = {"format": FORMAT, "key": key, "prev": prev, "start": start,

@@ -85,6 +85,8 @@ class _GpuKeepalive:
             on_done = lambda _f, _e=ev: _e.set()
             for f in futs:
                 f.add_done_callback(on_done)
+                if ev.is_set():
+                    break
         else:
             pending = [f for f in futs if not f.done()]
             if not pending:
