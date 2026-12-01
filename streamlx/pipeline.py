@@ -702,6 +702,8 @@ class PipelinedDecoder:
         the adapter's record for its rollback). A step that raises (a read
         failed) leaves the pools usable: see _abandon. The cache then holds
         part of the step and is the caller's to drop."""
+        if self.ex is None:
+            raise RuntimeError("PipelinedDecoder is closed")
         if self.one_forward:
             logits, rows, rec = self.ad.verify(toks, self.cache)
             outs = greedy(logits[0])

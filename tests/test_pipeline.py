@@ -704,9 +704,23 @@ class CopiedDrafts(unittest.TestCase):
         dec.close()
         dec.close()
         self.assertIsNone(dec.ex)
+        off0 = cache[0].offset
         with self.assertRaises(RuntimeError):
-            dec.step([1], len(PROMPT))
+            dec.step([1], off0)
+        self.assertEqual(cache[0].offset, off0)
         self.assertTrue(all(not p.id2slot for p in pools.values()))
+
+        # All-held (one_forward) decoder also rejects step() after close()
+        # without advancing the cache.
+        mh, ph = self.ck.held()
+        ch = make_prompt_cache(mh)
+        dech = PipelinedDecoder(adapter_for(mh, None), ph, ch, k_max=2,
+                                adaptive=False, self_gate=False)
+        self.assertTrue(dech.one_forward)
+        dech.close()
+        with self.assertRaises(RuntimeError):
+            dech.step([1], 0)
+        self.assertEqual(ch[0].offset, 0)
 
     def _decode(self, context, head=_MuteHead, plain=False, held=False, **kw):
         """(decoder, the head's first row, context(seq)) on the toy streamed,

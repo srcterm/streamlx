@@ -729,20 +729,19 @@ class StreamingModelProvider(srv.ModelProvider):
             # the most the pools may take; they start at what the first
             # request's estimate would give them (_govern_request)
             lim = _CFG["memory_bytes"]
-            _CFG["budget_bytes"] = (budget_within(lim - _MARGIN,
-                                                  _STATE["pools"])
-                                    if lim else 8 * 2**30)
-            start = (_CFG["budget_bytes"] - _buffer_reserve() - 2 * 2**30
-                     if lim else _CFG["budget_bytes"])
+            max_budget = (budget_within(lim - _MARGIN, _STATE["pools"])
+                          if lim else 8 * 2**30)
+            start = (max_budget - _buffer_reserve() - 2 * 2**30
+                     if lim else max_budget)
         else:
-            start = _CFG["budget_bytes"]
+            max_budget = start = _CFG["budget_bytes"]
         t1 = time.perf_counter()
         got = resize_pools(_STATE["pools"], max(start, 2**30))
         slots = sum(p.n_slots for p in _STATE["pools"].values())
         whole = all(p.n_slots == p.n_experts
                     for p in _STATE["pools"].values())
         print(f"[streamlx] expert pools: {slots} slots, {got / 2**30:.1f} GiB"
-              f" (at most {_CFG['budget_bytes'] / 2**30:.1f})"
+              f" (at most {max_budget / 2**30:.1f})"
               + (f"; every expert read in {time.perf_counter() - t1:.1f}s"
                  if whole else ""), file=sys.stderr)
 
@@ -758,6 +757,7 @@ class StreamingModelProvider(srv.ModelProvider):
             print(f"[streamlx] history ends before "
                   f"{tokenizer.decode(_STATE['suffix'])!r}", file=sys.stderr)
 
+        _CFG["budget_bytes"] = max_budget
         self.model_key = (model_path, adapter_path, draft_model_path)
         self.model = model
         self.tokenizer = tokenizer
