@@ -766,7 +766,7 @@ class PipelinedDecoder:
                 s.out = greedy(self.ad.logits(s.h)[0, -1])
                 mx.async_eval(s.out)         # run while the others finish
                 continue
-            if K > 1 and (s.i > 0 or self._snap0):
+            if s.i > 0 or self._snap0:
                 t0 = time.perf_counter()
                 snaps[s.l][s.i] = self._snap(self.cache[s.l])
                 self.t_snap += time.perf_counter() - t0

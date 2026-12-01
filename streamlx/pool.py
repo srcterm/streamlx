@@ -350,6 +350,7 @@ class StreamingSwitchMLP:
         self.slot_table = np.full(self.n_experts, self.SENTINEL,
                                   dtype=np.uint32)
         self._slot_ver = 0
+        self._sliced: set[tuple[str, str]] = set()
         # x -> the block's router logits (set at wrap time, None when the
         # router was not found): what rank() is given for a decode token
         self.router = None
@@ -695,41 +696,53 @@ class StreamingSwitchMLP:
         resident changes, so outputs don't. Call it with nothing in flight
         on the pool (between requests). Returns the new count."""
         n = max(self.min_slots, min(int(n_slots), self.n_experts))
-        if n == self.n_slots and all(
-                t.shape[0] == n for pr in self.pool.values()
-                for t in pr.values()):
+        if n == self.n_slots and not self._sliced:
             return n
         if not self.id2slot:
             # Empty pool: replace one tensor at a time (no concatenation copy,
             # transient peak bounded to a single tensor). On a mid-resize
-            # failure, keep self.pool and self.n_slots consistent and usable.
+            # failure, bring every projection/part to a single consistent slot
+            # count so an immediate forward succeeds without retrying resize().
             old_n = self.n_slots
             done: list[tuple[str, str]] = []
             try:
                 for proj in self.projs:
                     for part in self.parts:
-                        if self.pool[proj][part].shape[0] == n:
+                        if ((proj, part) not in self._sliced
+                                and self.pool[proj][part].shape[0] == n):
                             continue
                         loc = self.triples_loc[proj][part]
                         a = mx.zeros((n,) + loc.shape[1:],
                                      dtype=_DTYPE[loc.dtype])
                         mx.eval(a)
                         self.pool[proj][part] = a
+                        self._sliced.discard((proj, part))
                         done.append((proj, part))
             except BaseException:
                 if done:
+                    avail = old_n if n > old_n else n
                     if n > old_n:
                         for proj, part in done:
                             loc = self.triples_loc[proj][part]
                             try:
-                                a = mx.zeros((old_n,) + loc.shape[1:],
+                                a = mx.zeros((avail,) + loc.shape[1:],
                                              dtype=_DTYPE[loc.dtype])
                                 mx.eval(a)
                                 self.pool[proj][part] = a
+                                self._sliced.discard((proj, part))
                             except BaseException:
                                 break
-                    avail = min(t.shape[0] for pr in self.pool.values()
-                                for t in pr.values())
+                    for proj in self.projs:
+                        for part in self.parts:
+                            t = self.pool[proj][part]
+                            if t.shape[0] > avail:
+                                v = t[:avail]
+                                try:
+                                    mx.eval(v)
+                                except BaseException:
+                                    pass
+                                self.pool[proj][part] = v
+                                self._sliced.add((proj, part))
                     self.n_slots = avail
                     self.free = list(range(avail))
                     self._slot_ver += 1
@@ -758,8 +771,16 @@ class StreamingSwitchMLP:
                     a = mx.take(self.pool[proj][part], idx, axis=0)
                     mx.eval(a)
                     self.pool[proj][part] = a
+                    self._sliced.discard((proj, part))
             self.free = free
             self._slot_ver += 1
+        elif n == self.n_slots:
+            idx = mx.arange(n, dtype=mx.uint32)
+            for proj, part in list(self._sliced):
+                a = mx.take(self.pool[proj][part], idx, axis=0)
+                mx.eval(a)
+                self.pool[proj][part] = a
+                self._sliced.discard((proj, part))
         else:
             add = n - self.n_slots
             for proj in self.projs:
@@ -770,6 +791,7 @@ class StreamingSwitchMLP:
                                        dtype=old.dtype)])
                     mx.eval(a)
                     self.pool[proj][part] = a
+                    self._sliced.discard((proj, part))
             self.free.extend(range(self.n_slots, n))
         self.n_slots = n
         return n

@@ -224,8 +224,9 @@ class WholeModel(unittest.TestCase):
         self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p2}), [])
 
         # 3) Mid-resize failure after 1st tensor succeeded (grow & shrink)
-        # keeps pool consistent, usable, and bounded to 1-tensor peak
-        _, pools3 = self.ck.streaming(8)
+        # leaves every projection/part at one consistent slot count so an
+        # immediate forward succeeds without retrying resize().
+        m3, pools3 = self.ck.streaming(8)
         p3 = pools3[0]
         real_eval = mx.eval
         calls = [0]
@@ -233,30 +234,72 @@ class WholeModel(unittest.TestCase):
         def fail_second(*a, **kw):
             calls[0] += 1
             if calls[0] == 2:
-                raise RuntimeError("mid-grow")
+                raise RuntimeError("mid-resize")
             return real_eval(*a, **kw)
 
         with mock.patch("streamlx.pool.mx.eval", side_effect=fail_second):
             with self.assertRaises(RuntimeError):
                 p3.resize(12)
         self.assertEqual(p3.n_slots, 8)
+        self.assertFalse(p3._sliced)
         self.assertTrue(all(t.shape[0] == 8 for pr in p3.pool.values()
                             for t in pr.values()))
-        p3.ensure([0, 1, 2, 3, 4, 5, 6, 7])
+        toks = mx.array([[1, 2, 3, 4]])
+        want = self.ck.ref(toks)
+        got3 = m3(toks)
+        mx.eval(want, got3)
+        self.assertTrue(bool(mx.array_equal(got3, want)))
         self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p3}), [])
 
-        _, pools4 = self.ck.streaming(8)
+        # Persistent failure during grow rollback still leaves uniform 8-row views
+        m3b, pools3b = self.ck.streaming(8)
+        p3b = pools3b[0]
+        calls[0] = 0
+
+        def fail_from_second(*a, **kw):
+            calls[0] += 1
+            if calls[0] >= 2:
+                raise RuntimeError("persistent")
+            return real_eval(*a, **kw)
+
+        with mock.patch("streamlx.pool.mx.eval", side_effect=fail_from_second):
+            with self.assertRaises(RuntimeError):
+                p3b.resize(12)
+        self.assertEqual(p3b.n_slots, 8)
+        self.assertTrue(p3b._sliced)
+        self.assertTrue(all(t.shape[0] == 8 for pr in p3b.pool.values()
+                            for t in pr.values()))
+        got3b = m3b(toks)
+        mx.eval(got3b)
+        self.assertTrue(bool(mx.array_equal(got3b, want)))
+        self.assertEqual(p3b.resize(8), 8)
+        self.assertFalse(p3b._sliced)
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p3b}), [])
+
+        # Mid-shrink failure: immediate forward works before any retry, and
+        # retrying resize(4) while populated compacts views cleanly.
+        m4, pools4 = self.ck.streaming(8)
         p4 = pools4[0]
         calls[0] = 0
         with mock.patch("streamlx.pool.mx.eval", side_effect=fail_second):
             with self.assertRaises(RuntimeError):
                 p4.resize(4)
         self.assertEqual(p4.n_slots, 4)
-        self.assertEqual(p4.resize(4), 4)
+        self.assertTrue(p4._sliced)
         self.assertTrue(all(t.shape[0] == 4 for pr in p4.pool.values()
                             for t in pr.values()))
-        p4.ensure([0, 1, 2, 3])
+        got4 = m4(toks)
+        mx.eval(got4)
+        self.assertTrue(bool(mx.array_equal(got4, want)))
+        self.assertTrue(p4.id2slot)
+        self.assertEqual(p4.resize(4), 4)
+        self.assertFalse(p4._sliced)
+        self.assertTrue(all(t.shape[0] == 4 for pr in p4.pool.values()
+                            for t in pr.values()))
         self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p4}), [])
+        got4_after = m4(toks)
+        mx.eval(got4_after)
+        self.assertTrue(bool(mx.array_equal(got4_after, want)))
 
 
 class ReadIntoCoalesce(unittest.TestCase):

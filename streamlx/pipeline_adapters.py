@@ -267,8 +267,9 @@ class StandardMoEAdapter:
         else:
             for c, s in zip(cache, rec.snap):
                 restore_cache(c, s)
-            self.model(mx.array([rec.toks[:keep]]), cache=cache)
-            mx.eval([c.state for c in cache])
+            if keep:
+                self.model(mx.array([rec.toks[:keep]]), cache=cache)
+                mx.eval([c.state for c in cache])
         rec.toks = rec.toks[:keep]
 
     # -- drafting ----------------------------------------------------------------

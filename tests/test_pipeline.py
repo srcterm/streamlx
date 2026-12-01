@@ -152,7 +152,8 @@ class Rollback(unittest.TestCase):
 
     def test_stream0_snapshot_contract(self):
         # Public step() + rollback(snaps, 0) restores every layer to before
-        # stream 0 and reproduces reference next-token logits bit-for-bit.
+        # stream 0 (both multi-token and single-token) and reproduces
+        # reference next-token logits bit-for-bit.
         m, pools = self.ck.streaming(8)
         ad = adapter_for(m, None)
         cache = self.caches(m, None)
@@ -161,10 +162,11 @@ class Rollback(unittest.TestCase):
                 self.ck.ref(mx.array([PROMPT]), cache=ref_cache))
         dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=3,
                                adaptive=False, self_gate=False)
-        _, _, snaps = dec.step([1, 2, 3], len(PROMPT))
-        self.assertTrue(all(ls[0] is not None for ls in snaps))
-        dec.rollback(snaps, 0)
-        self.assertEqual(cache[0].offset, len(PROMPT))
+        for step_toks in ([1, 2, 3], [9]):
+            _, _, snaps = dec.step(step_toks, len(PROMPT))
+            self.assertTrue(all(ls[0] is not None for ls in snaps))
+            dec.rollback(snaps, 0)
+            self.assertEqual(cache[0].offset, len(PROMPT))
         got = m(mx.array([[7]]), cache=cache)
         want = self.ck.ref(mx.array([[7]]), cache=ref_cache)
         mx.eval(got, want)
