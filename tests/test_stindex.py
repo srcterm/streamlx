@@ -106,24 +106,43 @@ class CheckpointFiles(unittest.TestCase):
         import os
         import tempfile
 
-        from streamlx.stindex import read_config, read_weight_map
+        from streamlx.stindex import _load_json, read_config, read_weight_map
 
         with tempfile.TemporaryDirectory(prefix="streamlx-cfg-") as tmp:
             root = Path(tmp)
             cfg_p = root / "config.json"
             idx_p = root / "model.safetensors.index.json"
-            cfg_p.write_text(json.dumps({"num_experts_per_tok": 4}))
+            cfg_p.write_text(json.dumps({
+                "num_experts_per_tok": 4,
+                "text_config": {"rope_parameters": {"rope_type": "default"}},
+            }))
             idx_p.write_text(json.dumps({"weight_map": {"k1": "s1"}}))
             c1 = read_config(root)
-            self.assertIs(read_config(root), c1)
+            hits0 = _load_json.cache_info().hits
+            c2 = read_config(root)
+            self.assertGreater(_load_json.cache_info().hits, hits0)
             self.assertEqual(c1["num_experts_per_tok"], 4)
+            # Mutating returned config/nested dicts or weight_map must not
+            # poison subsequent cached reads (e.g. qwen4_exp TextConfig).
+            c1["num_experts_per_tok"] = 99
+            c1["text_config"]["rope_parameters"].pop("rope_type")
+            self.assertEqual(c2["num_experts_per_tok"], 4)
+            self.assertEqual(
+                read_config(root)["text_config"]["rope_parameters"]["rope_type"],
+                "default")
+            wm1 = read_weight_map(root)
+            self.assertEqual(wm1, {"k1": "s1"})
+            wm1["k1"] = "poison"
             self.assertEqual(read_weight_map(root), {"k1": "s1"})
 
             # Atomic replace preserving exact byte size and mtime_ns must still
             # invalidate both config and weight-map caches.
             st_cfg = cfg_p.stat()
             tmp_cfg = root / "config.json.tmp"
-            tmp_cfg.write_text(json.dumps({"num_experts_per_tok": 8}))
+            tmp_cfg.write_text(json.dumps({
+                "num_experts_per_tok": 8,
+                "text_config": {"rope_parameters": {"rope_type": "default"}},
+            }))
             os.utime(tmp_cfg, ns=(st_cfg.st_atime_ns, st_cfg.st_mtime_ns))
             os.replace(tmp_cfg, cfg_p)
             self.assertEqual(cfg_p.stat().st_size, st_cfg.st_size)

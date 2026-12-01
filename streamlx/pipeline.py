@@ -543,7 +543,10 @@ class AdaptiveK:
         return best_k, False
 
     def copy_width(self, limit: int, run: int) -> int:
-        n, p = min(limit, run), self.cal(_LK_CONF)
+        n = min(limit, run)
+        if n <= 0:
+            return 0
+        p = self.cal(_LK_CONF)
         if self.enabled and p < 1.0:
             n = max(1, min(n, int(math.log(0.5) / math.log(max(p, 0.01)))))
         return n

@@ -129,7 +129,7 @@ from streamlx.integrate import (
     resize_pools,
 )
 from streamlx.kvcache import PagedPromptCache, settled_bytes, stored_bytes
-from streamlx.session import PREFILL_STEP, load_session, prefill_prompt
+from streamlx.session import PREFILL_STEP, _close_all, load_session, prefill_prompt
 
 _CFG = {"trust": False, "tokenizer_config": {},
         "draft_head": "auto", "draft_k": None}
@@ -404,6 +404,7 @@ def _prefill_history(kwargs: dict, adapter=None) -> int:
         if paged is not None:
             paged.save_progress(base + done, cache)
         cb(done, len(prompt))
+        mx.clear_cache()
         return _GOV.on_chunk(pools, cache, done, n, later,
                              len(prompt) - done, step)
 
@@ -645,37 +646,43 @@ class StreamingModelProvider(srv.ModelProvider):
             draft_head=_CFG["draft_head"], draft_k=_CFG["draft_k"],
             trust_remote_code=_CFG["trust"],
             tokenizer_config=_CFG["tokenizer_config"])
-        model, tokenizer, pools = sess.model, sess.tokenizer, sess.pools
+        dec = None
+        try:
+            model, tokenizer, pools = sess.model, sess.tokenizer, sess.pools
+            if sess.adapter is not None and pools:
+                from streamlx.pipeline import PipelinedDecoder
+
+                dec = PipelinedDecoder(
+                    sess.adapter, pools, [], k_max=sess.draft_k,
+                    plain_fn=sess.adapter.plain)
+            max_budget, start = _GOV.initial_budget(pools)
+            t1 = time.perf_counter()
+            got = resize_pools(pools, start)
+            slots = sum(p.n_slots for p in pools.values())
+            whole = all(p.n_slots == p.n_experts for p in pools.values())
+            print(f"[streamlx] expert pools: {slots} slots, {got / 2**30:.1f} GiB"
+                  f" (at most {max_budget / 2**30:.1f})"
+                  + (f"; every expert read in {time.perf_counter() - t1:.1f}s"
+                     if whole else ""), file=sys.stderr)
+
+            if (self.cli_args.use_default_chat_template
+                    and tokenizer.chat_template is None):
+                tokenizer.chat_template = tokenizer.default_chat_template
+            if chat_formats.reply_framing(tokenizer):
+                print("[streamlx] reply framing from the checkpoint's "
+                      "response_template", file=sys.stderr)
+            suffix = chat_formats.generation_suffix(
+                tokenizer, self.cli_args.chat_template_args)
+            if suffix:
+                print(f"[streamlx] history ends before "
+                      f"{tokenizer.decode(suffix)!r}", file=sys.stderr)
+        except BaseException:
+            _close_all(dec, sess)
+            raise
+
         _STATE["pools"], _STATE["reader"] = pools, sess.reader
-        _STATE["decoder"] = None
-        if sess.adapter is not None:
-            from streamlx.pipeline import PipelinedDecoder
-
-            _STATE["decoder"] = PipelinedDecoder(
-                sess.adapter, pools, [], k_max=sess.draft_k,
-                plain_fn=sess.adapter.plain)
-        max_budget, start = _GOV.initial_budget(pools)
-        t1 = time.perf_counter()
-        got = resize_pools(pools, start)
-        slots = sum(p.n_slots for p in pools.values())
-        whole = all(p.n_slots == p.n_experts for p in pools.values())
-        print(f"[streamlx] expert pools: {slots} slots, {got / 2**30:.1f} GiB"
-              f" (at most {max_budget / 2**30:.1f})"
-              + (f"; every expert read in {time.perf_counter() - t1:.1f}s"
-                 if whole else ""), file=sys.stderr)
-
-        if (self.cli_args.use_default_chat_template
-                and tokenizer.chat_template is None):
-            tokenizer.chat_template = tokenizer.default_chat_template
-        if chat_formats.reply_framing(tokenizer):
-            print("[streamlx] reply framing from the checkpoint's "
-                  "response_template", file=sys.stderr)
-        _STATE["suffix"] = chat_formats.generation_suffix(
-            tokenizer, self.cli_args.chat_template_args)
-        if _STATE["suffix"]:
-            print(f"[streamlx] history ends before "
-                  f"{tokenizer.decode(_STATE['suffix'])!r}", file=sys.stderr)
-
+        _STATE["decoder"] = dec
+        _STATE["suffix"] = suffix
         _GOV.budget_bytes = max_budget
         self.model_key = (model_path, adapter_path, draft_model_path)
         self.model = model

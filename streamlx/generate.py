@@ -98,22 +98,22 @@ def main() -> int:
         args.model, 2**30 if auto else int(args.budget_gib * 2**30),
         draft_head=args.draft_head, draft_k=args.draft_k,
         trust_remote_code=args.trust_remote_code, log_prefix="[load]")
-    model, tokenizer, pools, reader = (
-        sess.model, sess.tokenizer, sess.pools, sess.reader)
-    drafter, ad, draft_k = sess.drafter, sess.adapter, sess.draft_k
-
-    # the memory limit, less what is resident, MLX's buffer cache and 2 GiB;
-    # the pools take it, or every expert when that is less
-    room = (budget_within(memory_limit(), pools, reserve=4 * 2**30)
-            if auto else int(args.budget_gib * 2**30))
-    # (sized, not read yet: a prompt whose chunks need the pools smaller
-    # would drop what was read and read it again after the prefill)
-    budget = resize_pools(pools, room, fill=False)
-    print(f"machine RAM: {ram:.0f} GB  |  expert budget: "
-          f"{budget / 2**30:.1f} GiB\n")
-
     dec = None
     try:
+        model, tokenizer, pools, reader = (
+            sess.model, sess.tokenizer, sess.pools, sess.reader)
+        drafter, ad, draft_k = sess.drafter, sess.adapter, sess.draft_k
+
+        # the memory limit, less what is resident, MLX's buffer cache and 2 GiB;
+        # the pools take it, or every expert when that is less
+        room = (budget_within(memory_limit(), pools, reserve=4 * 2**30)
+                if auto else int(args.budget_gib * 2**30))
+        # (sized, not read yet: a prompt whose chunks need the pools smaller
+        # would drop what was read and read it again after the prefill)
+        budget = resize_pools(pools, room, fill=False)
+        print(f"machine RAM: {ram:.0f} GB  |  expert budget: "
+              f"{budget / 2**30:.1f} GiB\n")
+
         # what stream_generate holds while it runs: MLX's buffers stay wired
         # instead of pageable, so a large trunk is not compressed or swapped
         with wired_limit(model, [generation_stream]):

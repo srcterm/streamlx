@@ -49,13 +49,15 @@ class LayerView:
 @contextmanager
 def patched_attrs(*patches):
     """Temporarily replace `(obj, name, value)` attributes and restore them."""
-    saved = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
+    applied = []
     try:
         for obj, name, val in patches:
+            orig = getattr(obj, name)
             setattr(obj, name, val)
+            applied.append((obj, name, orig))
         yield
     finally:
-        for obj, name, orig in reversed(saved):
+        for obj, name, orig in reversed(applied):
             setattr(obj, name, orig)
 
 
@@ -540,40 +542,63 @@ class VlmDrafter:
         draft.bind(_vlm_target(model, cfg))
         self.cache = None
         self.pending = []
+        self._drop = 0
 
     def reset(self) -> None:
         self.cache = self.head.make_cache()
         self.pending = []
+        self._drop = 0
+
+    def _pending_parts(self) -> list:
+        drop = getattr(self, "_drop", 0)
+        if not self.pending or not drop:
+            return list(self.pending)
+        return [self.pending[0][:, drop:]] + self.pending[1:]
 
     def prime_pairs(self, hidden, next_ids=None) -> None:
-        if not int(hidden.shape[1]):
+        m = int(hidden.shape[1])
+        if not m:
             return
-        self.pending.append(hidden)
-        if self._keep is None:
-            return
-        # Trim by token count in Python instead of chaining lazy mx.concatenate
-        # ops while gated off (avoids holding dead concat graphs in RAM).
         keep = self._keep
-        kept, total = [], 0
-        for h in reversed(self.pending):
-            need = keep - total
-            if need <= 0:
-                break
-            m = int(h.shape[1])
-            if m > need:
-                kept.append(h[:, -need:])
-                total = keep
-                break
-            kept.append(h)
-            total += m
-        kept.reverse()
-        self.pending = kept
+        if keep is None:
+            self.pending.append(hidden)
+            return
+        if keep <= 0:
+            self.pending = []
+            self._drop = 0
+            return
+        if m >= keep:
+            # Detach oversized prefill chunks into a compact `keep`-row buffer
+            # so the full chunk Metal allocation can be freed immediately.
+            if m > keep:
+                hidden = mx.array(hidden[:, -keep:])
+                mx.eval(hidden)
+            self.pending = [hidden]
+            self._drop = 0
+            return
+        # Track the trimmed prefix via an integer offset `_drop` on pending[0]
+        # instead of chaining lazy slice or concat ops while gated off.
+        self.pending.append(hidden)
+        drop = getattr(self, "_drop", 0)
+        excess = sum(int(h.shape[1]) for h in self.pending) - drop - keep
+        while excess > 0 and self.pending:
+            head_rem = int(self.pending[0].shape[1]) - drop
+            if excess >= head_rem:
+                self.pending.pop(0)
+                excess -= head_rem
+                drop = 0
+            else:
+                drop += excess
+                excess = 0
+        self._drop = drop
 
     def draft(self, pairs, depth: int):
         if self.cache is None or not pairs or depth <= 0:
             return [], []
-        hidden = mx.concatenate(self.pending + [h for h, _ in pairs], axis=1)
+        hidden = mx.concatenate(self._pending_parts() + [h for h, _ in pairs],
+                                axis=1)
         self.pending = []
+        self._drop = 0
         probs = []
 
         def greedy(logits):

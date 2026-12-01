@@ -1099,6 +1099,8 @@ class Controllers(unittest.TestCase):
         self.assertEqual((k, explored), (2, False))
         kc.reset_times()
         self.assertEqual(kc.t_step, {})
+        self.assertEqual(kc.copy_width(0, 10), 0)
+        self.assertEqual(kc.copy_width(5, 0), 0)
 
     def test_vlm_drafter_pending_trim_and_patched_attrs(self):
         from streamlx.pipeline_adapters import VlmDrafter, patched_attrs
@@ -1106,15 +1108,21 @@ class Controllers(unittest.TestCase):
         d = object.__new__(VlmDrafter)
         d._keep = 5
         d.pending = []
+        d._drop = 0
         a = mx.arange(3).reshape(1, 3, 1)
         b = mx.arange(3, 7).reshape(1, 4, 1)
         c = mx.arange(7, 9).reshape(1, 2, 1)
         for h in (a, b, c):
             d.prime_pairs(h)
-        # Kept without chaining lazy concatenations: last 5 elements are 4..8
-        cat = mx.concatenate(d.pending, axis=1).reshape(-1).tolist()
+        # Kept without chaining lazy concatenations/slices: last 5 are 4..8
+        cat = mx.concatenate(d._pending_parts(), axis=1).reshape(-1).tolist()
         self.assertEqual(cat, [4, 5, 6, 7, 8])
-        self.assertGreaterEqual(len(d.pending), 2)
+        self.assertEqual(d._drop, 1)
+        # Oversized chunk detaches cleanly to keep rows with _drop == 0
+        d.prime_pairs(mx.arange(10, 22).reshape(1, 12, 1))
+        cat2 = mx.concatenate(d._pending_parts(), axis=1).reshape(-1).tolist()
+        self.assertEqual(cat2, [17, 18, 19, 20, 21])
+        self.assertEqual(d._drop, 0)
 
         box = SimpleNamespace(x=1, y=2)
         with self.assertRaises(RuntimeError):
@@ -1122,6 +1130,17 @@ class Controllers(unittest.TestCase):
                 self.assertEqual((box.x, box.y), (10, 20))
                 raise RuntimeError("boom")
         self.assertEqual((box.x, box.y), (1, 2))
+
+        class _ReadOnly:
+            @property
+            def ro(self):
+                return 7
+
+        ro = _ReadOnly()
+        with self.assertRaises(AttributeError):
+            with patched_attrs((box, "x", 99), (ro, "ro", 8)):
+                pass
+        self.assertEqual(box.x, 1)
 
     def test_decoder_gate_controls_forward_to_self_gate(self):
         ck = toy.Checkpoint()

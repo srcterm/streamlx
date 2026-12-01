@@ -287,6 +287,14 @@ class CacheGrowth(unittest.TestCase):
         self.assertEqual([n for n, _ in primed], [7, 4])
         self.assertEqual([t for _, ts in primed for t in ts], prompt[1:])
 
+        with self.assertRaises(ValueError):
+            prefill_prompt(m, make_prompt_cache(m), prompt, [0])
+        with self.assertRaises(ValueError):
+            prefill_prompt(m, make_prompt_cache(m), prompt, [len(prompt) + 1])
+        with self.assertRaises(ValueError):
+            prefill_prompt(m, make_prompt_cache(m), prompt, [4, 4],
+                           after_chunk=lambda *_a: [len(prompt)])
+
     def test_load_session_closes_resources_on_drafter_failure(self):
         from unittest import mock
 
@@ -307,6 +315,22 @@ class CacheGrowth(unittest.TestCase):
                 session.load_session("/fake/model", 2**30,
                                      draft_head="/bad/head")
         self.assertEqual(closed, ["model", "reader"])
+
+        # Auto draft-head fallback resets draft_k to 0 so headless decoding
+        # does not arm SelfGate with a stale k > 1.
+        with mock.patch.object(
+                session, "load_streaming_model",
+                return_value=(dummy_model, object(), {}, dummy_reader)), \
+                mock.patch.object(
+                    session, "default_draft", return_value=("/bad/head", 6)), \
+                mock.patch.object(
+                    session, "load_drafter",
+                    side_effect=RuntimeError("head unavailable")), \
+                mock.patch.object(
+                    session, "headless_adapter", return_value=object()):
+            sess = session.load_session("/fake/model", 2**30, draft_head="auto")
+        self.assertIsNone(sess.drafter)
+        self.assertEqual(sess.draft_k, 0)
 
     def test_pipelined_ignores_progress_callback_return_value(self):
         ck = toy.Checkpoint()

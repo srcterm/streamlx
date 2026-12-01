@@ -7,6 +7,7 @@ stacked tensor is one contiguous byte range: base + e * stride.
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import re
@@ -62,13 +63,13 @@ def _read_json(path: Path) -> dict:
 
 
 def read_config(model_dir: str | Path) -> dict:
-    """Read a checkpoint's config.json (cached by path, identity, and stat)."""
-    return _read_json(Path(model_dir) / "config.json")
+    """Read a checkpoint's config.json (cached; returns a fresh deep copy)."""
+    return copy.deepcopy(_read_json(Path(model_dir) / "config.json"))
 
 
 def read_weight_map(model_dir: str | Path) -> dict[str, str]:
-    """Read a checkpoint's model.safetensors.index.json weight_map (cached)."""
-    return _read_json(Path(model_dir) / "model.safetensors.index.json")["weight_map"]
+    """Read a checkpoint's model.safetensors.index.json weight_map (cached copy)."""
+    return dict(_read_json(Path(model_dir) / "model.safetensors.index.json")["weight_map"])
 
 
 @dataclass(frozen=True)

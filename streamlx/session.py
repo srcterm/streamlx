@@ -84,7 +84,10 @@ def load_session(model_dir: str, initial_budget_bytes: int, *,
                   f"{k} tokens " + ("a forward" if getattr(ad, "batched", 0)
                                     else "in flight"), file=sys.stderr)
         elif draft_head == "auto":    # none, or one that did not load
+            k = 0
             ad = headless_adapter(model, pools)    # drafts by copy alone
+        else:
+            k = 0
 
         return StreamingSession(model=model, tokenizer=tokenizer, pools=pools,
                                 reader=reader, drafter=drafter, adapter=ad,
@@ -115,7 +118,9 @@ def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
     remaining = list(sizes)
     if not remaining:
         return 0, None, None
-    tokens = mx.array(prompt[:sum(remaining)])
+    if any(n <= 0 for n in remaining) or sum(remaining) > len(prompt):
+        raise ValueError(f"invalid chunk sizes {remaining} for prompt of length {len(prompt)}")
+    tokens = mx.array(prompt)
     done = 0
     first_tok = None
     last_hidden = None
@@ -164,5 +169,9 @@ def prefill_prompt(model, cache, prompt: list[int], sizes: list[int], *,
         if after_chunk is not None:
             updated = after_chunk(done, n, remaining)
             if isinstance(updated, list):
-                remaining = updated
+                if any(m <= 0 for m in updated) or done + sum(updated) > len(prompt):
+                    raise ValueError(
+                        f"invalid updated chunk sizes {updated} at done={done} "
+                        f"for prompt of length {len(prompt)}")
+                remaining = list(updated)
     return done, first_tok, last_hidden
