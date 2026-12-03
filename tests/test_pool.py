@@ -696,6 +696,65 @@ class Keepalive(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_qwen_ple_close_leaves_nothing_inflight(self):
+        """close() returns holding no read: wait() returns before the reads'
+        done-callbacks (_forget) run, so close() drops what it drained. The
+        callbacks are held here until close() has returned."""
+        import importlib.util
+        import os
+        import tempfile
+        import threading
+        from concurrent.futures import wait
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("mlx_vlm") is None:
+            self.skipTest("needs mlx-vlm")
+        import numpy as np
+        from streamlx.qwen4_exp import _PreadRows
+
+        data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data.tobytes())
+            path = f.name
+        held, go = threading.Event(), threading.Event()
+        try:
+            arr = SimpleNamespace(filename=path, offset=0, shape=(16, 8),
+                                  dtype=np.dtype(np.uint16))
+            store = SimpleNamespace(_tensor_names=["w"],
+                                    _shards=[(0, 16, {"w": arr})])
+            rows = _PreadRows(store, workers=2)
+            forget = rows._forget
+
+            def late_forget(fut):
+                held.wait(timeout=5.0)
+                forget(fut)
+
+            rows._forget = late_forget
+            real_preadv = os.preadv
+
+            def gated_preadv(fd, bufs, off):    # until the callbacks are on
+                go.wait(timeout=5.0)
+                return real_preadv(fd, bufs, off)
+
+            try:
+                # one row, one read: its held callback leaves the executor
+                # (shared, two workers in these tests) a free worker
+                with mock.patch("streamlx.qwen4_exp.os.preadv",
+                                side_effect=gated_preadv):
+                    rows.ahead([3])
+                    _, outs, futs = rows._ahead
+                    go.set()
+                    wait(futs)
+                rows.close()
+                self.assertEqual(rows._inflight, set())
+                np.testing.assert_array_equal(outs[0], data[[3]])
+            finally:
+                held.set()
+                go.set()
+                rows.close()
+        finally:
+            os.unlink(path)
+
     def test_qwen_ple_hardening_and_module_tree(self):
         import importlib.util
         import os

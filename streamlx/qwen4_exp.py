@@ -116,6 +116,10 @@ class _PreadRows:
             fds, self._fds = self._fds, []
         if pending:
             wait(pending)
+            # wait() returns before the futures' done-callbacks (_forget) have
+            # run: drop them here, so a closed reader holds no read
+            with self._lock:
+                self._inflight.difference_update(pending)
         for fd in fds:
             try:
                 os.close(fd)
