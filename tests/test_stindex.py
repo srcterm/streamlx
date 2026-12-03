@@ -101,6 +101,28 @@ class CheckpointFiles(unittest.TestCase):
             self.assertEqual(l2["gate_up_proj"]["weight"].dtype, "U32")
             self.assertEqual(l2["gate_up_proj"]["scales"].dtype, "U8")
 
+    def test_vlm_export_shim_needs_a_readable_index(self):
+        """No index is a single-file checkpoint (None, as is a native
+        export's index); an index that cannot be read raises at once instead
+        of failing later inside mlx-lm's load."""
+        import json
+        import tempfile
+
+        from streamlx.integrate import _vlm_export_shim
+
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(_vlm_export_shim(d))
+            idx = Path(d) / "model.safetensors.index.json"
+            idx.write_text(json.dumps(
+                {"weight_map": {"model.norm.weight": "a.safetensors"}}))
+            self.assertIsNone(_vlm_export_shim(d))
+            idx.write_text("{")
+            with self.assertRaises(ValueError):
+                _vlm_export_shim(d)
+            idx.write_text(json.dumps({"metadata": {"total_size": 0}}))
+            with self.assertRaises(KeyError):
+                _vlm_export_shim(d)
+
     def test_cached_config_and_weight_map_invalidate_on_change(self):
         import json
         import os

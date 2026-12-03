@@ -315,15 +315,23 @@ class _Read:
 
 
 class SelfGate:
-    """Online A/B gate comparing drafting ON vs plain decoding OFF.
+    """Online A/B gate: drafting ON against plain decoding OFF.
 
-    Measures seconds per committed token with drafting ON (pipelined steps +
-    gated plain steps, with draft and rollback) and OFF (plain_fn + feed),
-    keeps the faster arm for an exponentially backed-off hold period, and
-    re-probes the other arm afterwards. Starts on the plain arm and ends a
-    probe early once clearly slower (except ON probes when every expert is
-    held). Skips cold sequence steps, the first settle step after a switch,
-    and AdaptiveK exploration steps.
+    The pipeline pays only when fetch is a fraction of the step and the
+    drafter is byte-cheap and confident; elsewhere drafting costs bytes and
+    head compute for nothing. The gate measures seconds per committed token
+    with drafting ON (pipelined steps + gated plain steps, with the draft and
+    the rollback) and OFF (plain_fn, with the feed that keeps the head's cache
+    exact): each arm as it runs, up to where its next step can begin. It keeps
+    the faster arm for a hold period (doubled on a repeated verdict, up to
+    hold_max) and re-probes the other arm afterwards. Needs plain_fn; a
+    decoder without one always drafts. It starts on the plain arm and ends a
+    probe early once its arm is clearly the slower: a losing drafter costs
+    seconds per token on a slow model, a winning one gives up little (with
+    every expert held, a drafting probe runs to its end: `held`). Steps that
+    pay for learning rather than reflect an arm's rate are not charged: a
+    sequence's cold steps, the first after a switch and the K controller's
+    exploring. With no head (drafts by copy alone) there is nothing to gate.
     """
 
     def __init__(self, enabled: bool = True, *, probe: int = 24,
@@ -331,25 +339,31 @@ class SelfGate:
                  hold: int = 192, hold_max: int = 3072,
                  margin: float = 0.02):
         self.enabled = enabled
-        self.probe = probe
-        self.min_samples = min_samples
-        self.early = early
-        self.hold = hold
-        self.hold_max = hold_max
-        self.margin = margin
-        self.hold_cur = hold
-        self.drafting = True
-        self.phase = "on"
-        self.n = 0
-        self.t = 0.0
-        self.tok = 0
-        self.hold_left = 0
+        self.probe = probe              # steps (on) / tokens (off) per probe
+        self.min_samples = min_samples  # samples before a probe may end early,
+        self.early = early              # when this much slower than the other
+        self.hold = hold                # tokens between re-probes (doubles on
+        self.hold_max = hold_max        # a repeated verdict, up to this)
+        self.margin = margin            # ON must beat OFF by this to hold
+        self.hold_cur = hold            # the hold now
+        self.drafting = True            # current arm
+        self.phase = "on"               # on | off (probing or holding)
+        self.n = 0                      # samples in the current phase
+        self.t = 0.0                    # seconds in the current phase
+        self.tok = 0                    # tokens in the current phase
+        self.hold_left = 0              # tokens left in the hold
+        # sec/token per arm, and the verdicts: (spt_on, spt_off, chosen)
         self.spt: dict[str, float | None] = {"on": None, "off": None}
         self.decisions: list = []
-        self.settle = False
-        self.explore = False
-        self.draft_s = 0.0
-        self.warm = 0
+        self.settle = False             # skip the first step after a switch
+        self.explore = False            # the step in flight is K exploration
+        self.draft_s = 0.0              # draft seconds of the step in flight
+        self.warm = 0                   # steps since the sequence began
+        # every expert held (decode): a drafted step that loses costs at most
+        # about a plain step and a half, not seconds of reads, so a drafting
+        # probe runs to its end: cut after min_samples steps, one that began
+        # on less predictable text (a docstring before the code) misjudged
+        # the arm, the more so as plain steps that run ahead are cheaper
         self.held = False
         if self.enabled:
             self.begin("off")
@@ -377,7 +391,8 @@ class SelfGate:
             self.begin("off")
 
     def skip_copy(self) -> None:
-        """A copied step is neither arm's rate, nor is the step right after."""
+        """A step by copy is neither arm's rate; nor is the next step's, whose
+        draft or feed takes the copy's tokens to the head."""
         self.draft_s = 0.0
         self.settle = True
 
@@ -403,7 +418,8 @@ class SelfGate:
             self.settle = False
             return
         if explore:
-            # the K controller trying a K to learn its cost: not the arm's rate
+            # the K controller trying a K to learn its cost (a fresh time
+            # model tries every K, deep ones included): not the arm's rate
             return
         self.t += dt
         self.tok += tokens
@@ -444,8 +460,16 @@ class SelfGate:
 
 
 class AdaptiveK:
-    """Online K controller maximizing expected tokens/sec from step-time EMAs
-    and per-confidence-bucket acceptance calibration."""
+    """Online K controller: picks K per step to maximize expected tokens per
+    second from two online estimates, the wall time of a step at each K (EMA)
+    and the acceptance rate of a draft given its confidence (EMA per
+    confidence bucket, prior = the confidence itself). Content that drafts
+    badly (reasoning text) sinks to K=2; code climbs to k_max. enabled=False
+    runs every draft the head gives (tests).
+
+    The time model excludes each sequence's first two steps (the post-prefill
+    step is cold: pool churn, graph warmup) and explores: a K with fewer than
+    3 clean samples, or unsampled for explore_every steps, gets one step."""
 
     def __init__(self, enabled: bool = True, *, ema: float = 0.15,
                  explore_every: int = 40):
@@ -457,7 +481,8 @@ class AdaptiveK:
         self.t_last: dict[int, int] = {}         # K -> clock of last sample
         self.t_clock = 0
         self.warm = 0
-        # conf bucket -> EMA accept: 10 head buckets + bucket 10 for copies
+        # conf bucket -> EMA accept: the head's ten, then copied drafts'
+        # (their prior until measured)
         self.calib: list[float | None] = [None] * 10 + [_LK_PRIOR]
         self.calib_n = [0] * 11
 
@@ -480,7 +505,8 @@ class AdaptiveK:
 
     def learn_accept(self, confs, a: int) -> None:
         """Draft j (0-based) was accepted iff j < a - 1; draft j+1 was only
-        tried if draft j was accepted."""
+        tried if draft j was accepted. Per-bucket running mean for the
+        first observations (fast start), EMA after."""
         for j, c in enumerate(confs):
             if j > a - 1:
                 break
@@ -506,13 +532,17 @@ class AdaptiveK:
         if v is None:
             self.t_step[K] = dt
         elif n <= 5:
-            self.t_step[K] = v + (dt - v) / n
+            self.t_step[K] = v + (dt - v) / n    # count-mean: fast start
         else:
             self.t_step[K] = v + self.ema * (dt - v)
 
     def choose_k(self, confs) -> tuple[int, bool]:
-        """Return (K, explored) for K in [2, 1 + len(confs)] maximizing
-        E[tokens]/t_step[K]."""
+        """(K, explored): K in [2, 1 + len(confs)] maximizing
+        E[tokens]/t_step[K], explored when it is a K tried to learn its cost.
+        At least 2 whenever a draft exists: a K=1 step inside a pipelined
+        sequence is worse than a low-confidence K=2 step (the pool churns
+        faster under K>1, so the lone plain step pays more fetch than the
+        steady-state plain rate would credit it with)."""
         kmax = 1 + len(confs)
         if kmax <= 1:
             return 1, False
@@ -528,12 +558,15 @@ class AdaptiveK:
                 continue
             t = self.t_step.get(K)
             if t is None:
+                # unmeasured: optimistic so it gets tried once
                 base = ref if ref is not None else 0.25
                 t = base * (1.0 + 0.4 * (K - k_floor))
             rate = exp_tok / t
             if best_rate is None or rate > best_rate * 1.01:
                 best_k, best_rate = K, rate
         best_k = max(k_floor, min(best_k, kmax))
+        # exploration: a candidate the time model has not measured cleanly
+        # (< 3 samples) or not seen for explore_every steps gets one step
         for K in range(k_floor, kmax + 1):
             if K == best_k:
                 continue
@@ -543,6 +576,11 @@ class AdaptiveK:
         return best_k, False
 
     def copy_width(self, limit: int, run: int) -> int:
+        """Drafts for a step by copy: as many as the copy has predicted
+        tokens so far (run, at most limit; one that ends as it starts then
+        costs half a full step: a served reply lost 15 drafts to one), and
+        as are each more likely kept than not at the copies' measured
+        acceptance, at least one (which keeps measuring it)."""
         n = min(limit, run)
         if n <= 0:
             return 0
@@ -570,17 +608,31 @@ class PipelinedDecoder:
                  adaptive: bool = True, plain_fn=None, self_gate: bool = True,
                  lookup: int | None = None, k_copy: int | None = None):
         self.ad = adapter
+        # Drafts by copy (Lookup): the match length that starts one, default
+        # LOOKUP, 0 for none. A copy that has held is drafted from whatever
+        # the head has and whatever the gate's arm: its steps are neither
+        # arm's rate, so they are not charged to the gate.
         n = LOOKUP if lookup is None else lookup
         self.lookup = Lookup(n) if n > 0 else None
         self._k_copy = k_copy         # None: by the kind of step (_mode)
         self.pools = pools
         self.cache = cache
+        # plain_fn(tok, cache) -> (logits [1,1,V], hidden): the host's own
+        # one-token forward, tok an id or the step before's argmax still
+        # being computed (a step queued ahead: _plain_queue). A step with no
+        # drafts to launch runs through it instead of a lone K=1 pipeline
+        # step (which would compute nothing while its experts are read). The
+        # hidden must be what the adapter's draft() consumes. The self-gate
+        # (SelfGate) needs it; K per step is AdaptiveK's.
         self.plain_fn = plain_fn
         self.k_max = max(1, k_max)
         self.gate = SelfGate(bool(self_gate) and plain_fn is not None
                              and self.k_max > 1)
         self.k_ctrl = AdaptiveK(adaptive)
         self.plain_steps = 0
+        # a host whose caches mutate live state in place in a way the
+        # generic snapshot does not know (pooling rings, a window inside
+        # another object) supplies its own snapshot/restore
         self._snap = getattr(adapter, "snapshot_cache", None) or snapshot_cache
         self._restore = getattr(adapter, "restore_cache", None) or restore_cache
         self.reader = next(iter(pools.values())).reader
@@ -597,7 +649,22 @@ class PipelinedDecoder:
         self.draft_tried = self.draft_ok = 0
         self._stale_drafter = False               # gated off with no feed
         self._built = 0.0             # host seconds building the last queued
-        # per-step expert read/settlement state
+        # A stream's misses are read straight into pool slots and computed
+        # from the pool like its resident experts. A slot is given up during
+        # a step only by an expert that neither this step's streams nor the
+        # last step's used at that layer: a gather still in flight never has
+        # a slot rewritten under it, streams in flight never evict each
+        # other's experts, and what the next token is likeliest to route to
+        # stays, whatever the budget. Of those experts the least recently
+        # used gives it up, or, where the pool ranks (pool.ranking: each
+        # stream's routing ranks its layer as a plain token's does), the one
+        # of the lowest worth. With no such slot the expert is read
+        # as arrays instead (handed to the streaming switch as
+        # pool.call_hint). Once every stream has computed a layer and an
+        # eval has run it, its pool takes the order, and the experts read as
+        # arrays, that the tokens would have left there one after another
+        # (_settle). An expert is read once a step however many streams
+        # route to it. Per-step read and settlement state:
         self._reads: dict = {}             # layer -> {expert: _Read} this step
         self._used: dict = {}              # layer -> [stream's experts, ...]
         self._last: dict = {}              # layer -> the last step's experts
@@ -606,6 +673,8 @@ class PipelinedDecoder:
         self._io = deque()                 # (start, end, layer) a read
         self._k_cur = 0
         self._snap0 = True                 # False inside _decode (always keeps stream 0)
+        # an adapter whose begin() routes with the block's own code lets the
+        # switch reuse that routing instead of syncing on it a second time
         self._exact_routing = bool(getattr(adapter, "exact_routing", False))
 
     self_gate = _gate_prop("enabled", bool)
@@ -1093,8 +1162,12 @@ class PipelinedDecoder:
                             and not self._copy_ready(1) else None)
                     nxt = int(tok.item())
                     # The gate is charged what the step costs without running
-                    # ahead (plus the next one's build, hidden here). A step
-                    # queued before the gate re-armed drafting is neither arm's.
+                    # ahead (plus the next one's build, hidden here): with
+                    # the arms some percent apart, its probes, on different
+                    # stretches of text, cannot resolve the overlap's tenth,
+                    # and charged as it runs the plain arm took code text
+                    # from drafting at a loss (F170). A step queued before
+                    # the gate re-armed drafting is neither arm's rate.
                     self._plain_done(time.perf_counter() - t0 + self._built,
                                      charge=not (queued and self.drafting))
                 else:

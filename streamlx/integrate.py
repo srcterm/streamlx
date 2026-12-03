@@ -976,7 +976,7 @@ def _vlm_export_shim(model_dir: str) -> dict | None:
 
     try:
         wm = read_weight_map(model_dir)
-    except (OSError, KeyError, ValueError):
+    except FileNotFoundError:     # a single-file checkpoint
         return None
     if not wm or not all(k.startswith("language_model.") for k in wm):
         return None
@@ -1086,6 +1086,17 @@ def _has_loop() -> bool:
     return "loop_config" in getattr(TextArgs, "__dataclass_fields__", {})
 
 
+def _close_all(*objs) -> None:
+    """Call idempotent .close() on each object, ignoring missing methods."""
+    for obj in objs:
+        fn = getattr(obj, "close", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 — never mask an earlier load error
+                pass
+
+
 def load_streaming_model(model_dir: str, budget_bytes: int,
                          k: int | None = None,
                          trust_remote_code: bool = False,
@@ -1126,27 +1137,36 @@ def load_streaming_model(model_dir: str, budget_bytes: int,
         model, tokenizer = _load(model_dir, lazy=True,
                                  tokenizer_config=tok_cfg,
                                  model_config=cfg_overlay or None)
-    index = SafetensorsIndex(model_dir)
-    reader = ExpertReader(index)
-    moe_layers = [i for i, l in enumerate(model.layers)
-                  if _moe_block(l) is not None]
-    bpe = {i: index.layer_expert_bytes(i) for i in moe_layers}
-    n_exp = {i: next(iter(index.switch_triples(i).values()))["weight"].shape[0]
-             for i in moe_layers}
-    first = split_slots(budget_bytes, {i: (bpe[i], n_exp[i], min(k, n_exp[i]))
-                                       for i in moe_layers})
-    pools = _wrap_moe_layers(model, model_dir, lambda i: max(k, first[i]),
-                             index=index, reader=reader, min_slots=k,
-                             require=False)
-    # the trunk: the experts' modules were replaced before any eval and
-    # never materialize
-    mx.eval(model.parameters())
-    # Pool slot buffers are plain-object attrs, invisible to parameters();
-    # eval them on the loader thread so multi-threaded hosts never touch
-    # lazy arrays stream-bound to a thread they don't run on.
-    mx.eval([t for p in pools.values()
-             for proj in p.pool.values() for t in proj.values()])
-    _fuse_visits(model)
+    reader = None
+    try:
+        index = SafetensorsIndex(model_dir)
+        reader = ExpertReader(index)
+        moe_layers = [i for i, l in enumerate(model.layers)
+                      if _moe_block(l) is not None]
+        bpe = {i: index.layer_expert_bytes(i) for i in moe_layers}
+        n_exp = {i: next(iter(index.switch_triples(i).values()))["weight"]
+                 .shape[0] for i in moe_layers}
+        first = split_slots(budget_bytes,
+                            {i: (bpe[i], n_exp[i], min(k, n_exp[i]))
+                             for i in moe_layers})
+        pools = _wrap_moe_layers(model, model_dir, lambda i: max(k, first[i]),
+                                 index=index, reader=reader, min_slots=k,
+                                 require=False)
+        # the trunk: the experts' modules were replaced before any eval and
+        # never materialize
+        mx.eval(model.parameters())
+        # Pool slot buffers are plain-object attrs, invisible to parameters();
+        # eval them on the loader thread so multi-threaded hosts never touch
+        # lazy arrays stream-bound to a thread they don't run on.
+        mx.eval([t for p in pools.values()
+                 for proj in p.pool.values() for t in proj.values()])
+        _fuse_visits(model)
+    except BaseException:
+        # close what the load opened (the reader's files and threads, a
+        # model's own readers such as Qwen3.8's PLE rows): a host that
+        # retries a failed load would open them again
+        _close_all(model, reader)
+        raise
     return model, tokenizer, pools, reader
 
 

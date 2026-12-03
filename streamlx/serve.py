@@ -206,7 +206,18 @@ def _grown_bytes(cache) -> int:
 class MemoryGovernor:
     """Keeps MLX memory under --memory-gib by sizing expert pools and prefill
     chunks from online measurements of decoding footprint, KV growth per token,
-    and per-chunk prefill working memory."""
+    and per-chunk prefill working memory.
+
+    A request's peak is the pools, the cache (the one the request starts from
+    plus the bytes a token has added so far times the tokens to come), what
+    decoding holds besides (trunk, draft head, working set: the most earlier
+    requests measured) and, while a prompt chunk is prefilled, that chunk's
+    working memory, which grows with its length. The pools sit idle while a
+    chunk's experts pass through the sweep's buffer, so they are sized for the
+    first chunk before the request (on_request), for each later one after the
+    chunk before it (on_chunk), and for decoding once the prompt is in. The
+    chunks are planned in on_request too (plan_chunks), so the first one sized
+    for is the first one prefilled."""
 
     def __init__(self, *, memory_bytes: int = 0,
                  budget_bytes: int | None = None,
@@ -214,6 +225,7 @@ class MemoryGovernor:
                  margin: int = _MARGIN, hyst: int = _HYST, grow: int = _GROW):
         self.memory_bytes = memory_bytes
         self.budget_bytes = budget_bytes
+        # the buffer cache a peak can hold
         self.mlx_cache_bytes = mlx_cache_bytes
         self.margin = margin
         self.hyst = hyst
@@ -243,9 +255,13 @@ class MemoryGovernor:
         return max_budget, max(start, 2**30)
 
     def fit_pools(self, pools: dict, target: float, why: str) -> None:
-        """Resize the trunk expert pools to `target` bytes (capped at
-        budget_bytes): down by `hyst`, up by `grow`, or up whenever the pools
-        can again hold every expert."""
+        """Resize the trunk expert pools to `target` bytes in all, at most
+        budget_bytes (--budget-gib): down by `hyst` or more, up by `grow` or
+        more (a resize copies every kept slot, ~1 s for 16 GiB), and up by any
+        amount that lets the pools hold every expert again: a model that fits
+        decodes from memory only while they do (no host sync a layer, plain
+        steps run ahead), and a prompt chunk that took less than `grow` from
+        them would otherwise leave it reading from the drive for good."""
         if not pools:
             return
         have = pool_bytes(pools)
@@ -259,13 +275,15 @@ class MemoryGovernor:
             return
         t0 = time.perf_counter()
         got = resize_pools(pools, max(target, 0))
-        if got != have:
+        if got != have:   # (pools that hold every expert have nothing to grow)
             print(f"[streamlx] memory: pools {have / 2**30:.1f} -> "
                   f"{got / 2**30:.1f} GiB ({why}; "
                   f"{time.perf_counter() - t0:.1f}s)", file=sys.stderr)
 
     def pools_for(self, cb: int, tokens: int, chunk: int = 0) -> float:
-        """Pool bytes that keep peak memory under memory_bytes."""
+        """The pool bytes that keep a peak under --memory-gib: with a cache of
+        cb bytes, `tokens` more to come and, for chunk >= PREFILL_MIN, a prompt
+        chunk of that many tokens in prefill."""
         pre = 0.0
         if chunk >= PREFILL_MIN:
             pre = (PREFILL_TOKEN_BYTES if self.pre is None else self.pre) * chunk
@@ -273,12 +291,19 @@ class MemoryGovernor:
                 - self.rest - cb - (self.slope or 0) * tokens - pre)
 
     def most_tokens(self, pools: dict, cb: int, tokens: int) -> int:
-        """Longest prompt chunk whose working memory fits with pools at floor."""
+        """The longest prompt chunk whose working memory fits what
+        --memory-gib leaves with a cache of cb bytes, `tokens` more to come and
+        the pools at their smallest (DeepSeek-V4.1 on a 32 GB Mac: ~1.9K
+        tokens)."""
         room = self.pools_for(cb, tokens) - pool_floor(pools)
         return max(PREFILL_MIN, int(room / (self.pre or PREFILL_TOKEN_BYTES)))
 
     def plan_chunks(self, pools: dict, cut: int, total_tokens: int,
                     cb: int, step: int) -> list[int]:
+        """The chunks _prefill_history prefills the request's history in:
+        --prefill-step-size chunks evened out, under --memory-gib none longer
+        than most_tokens allows (on_chunk plans the rest again from what the
+        chunks before measured)."""
         if cut < 1:
             return []
         most = (self.most_tokens(pools, cb, total_tokens + self.to_come)
@@ -286,21 +311,28 @@ class MemoryGovernor:
         return prefill_chunks(cut, step, most)
 
     def reset_peak(self) -> None:
+        """Start a new peak measurement, keeping the request's highest so far
+        for its summary line."""
         self.peak_all = max(self.peak_all, attention.peak_memory())
         attention.reset_peak_memory()
 
     def mark_decode(self, pools: dict, cache) -> None:
+        """Record decoding's peak above its pools and cache so far."""
         rest = (attention.peak_memory() - pool_bytes(pools)
                 - _cache_bytes(cache))
         self.peak_rest = max(self.peak_rest, rest)
 
     def measure_slope(self, gb: int, n_tokens: int) -> None:
-        """Cache bytes added per token from a continued cache (>= 256 tok)."""
+        """The cache bytes a token adds (_grown_bytes), from a request that
+        continued a cache (one that starts empty also allocates fixed state,
+        e.g. recurrent layers') over at least 256 tokens."""
         if self.gb0 > 0 and n_tokens >= 256 and gb > self.gb0:
             self.slope = max(self.slope or 0.0, (gb - self.gb0) / n_tokens)
 
     def on_request(self, pools: dict, kwargs: dict, cut: int) -> None:
-        """Before a request: plan history chunks and size pools for chunk 0."""
+        """--memory-gib, before a request: plan the history's chunks and size
+        the pools for the first, so the request's peak should stay under the
+        limit (see the class docstring)."""
         attention.reset_peak_memory()
         self.peak_all = 0
         prompt = kwargs.get("prompt")
@@ -312,6 +344,8 @@ class MemoryGovernor:
             return
         cb = _cache_bytes(cache)
         self.base = mx.get_active_memory() - cb - pool_bytes(pools)
+        # decoding's share; on the first request what is resident now plus
+        # 2 GiB
         self.rest = self.F if self.F is not None else self.base + 2 * 2**30
         self.gb0, self.peak_rest = _grown_bytes(cache), 0.0
         self.to_come = max(0, kwargs.get("max_tokens", 256))
@@ -325,8 +359,14 @@ class MemoryGovernor:
 
     def on_chunk(self, pools: dict, cache, done: int, n: int,
                  later: list[int], left: int, step: int) -> list[int]:
-        """After a prefill chunk: update prefill slope, replan remaining chunks,
-        and resize pools for the next chunk (or back up for decoding)."""
+        """--memory-gib after a prefill chunk of n tokens, before the chunks
+        `later`; returns the chunks to run instead. The chunk's working memory
+        a token is what its peak held above the pools, the cache and
+        decoding's share; the most over chunks is kept, and the later chunks
+        are planned again with it (fewer when it is below the first chunk's
+        estimate, more when above). Then the pools are sized for the next
+        chunk, or after the last one for decoding: they grow back, and
+        decoding reads again what the smaller pools dropped."""
         if not self.memory_bytes:
             return later
         cb = _cache_bytes(cache)
@@ -349,6 +389,8 @@ class MemoryGovernor:
         return later
 
     def on_done(self, pools: dict, cache, n_tokens: int) -> None:
+        """After a request: the bytes a token adds to the cache and decoding's
+        peak above pools and cache (kept as the maximum over requests)."""
         if not self.memory_bytes:
             return
         self.measure_slope(_grown_bytes(cache), n_tokens)
@@ -375,7 +417,18 @@ def _history_cut(prompt) -> int:
 def _prefill_history(kwargs: dict, adapter=None) -> int:
     """Prefill the request's uncached prompt up to where its history ends,
     store the cache there and leave the rest to stream_generate (updates
-    kwargs); returns the tokens prefilled here."""
+    kwargs); returns the tokens prefilled here. With a pipeline adapter the
+    draft head gets each chunk's context.
+
+    The history ends before the tokens the chat template appends to ask for
+    an answer. The next turn's prompt repeats this one up to there but not
+    always beyond (a thinking template renders a past answer without the
+    "<think>" it was prompted with), and hybrid caches (recurrent state,
+    rotating KV) cannot trim back, so a cache stored any later is of no use
+    to it. Stored there (a segment of the SSD prompt cache), the next turn
+    restores it and prefills only its new tokens. Prompts without
+    that suffix stop one token short of their end.
+    """
     prompt, cache, model = (kwargs.get(k)
                             for k in ("prompt", "prompt_cache", "model"))
     if cache is None or model is None or not isinstance(prompt, list):
@@ -641,6 +694,8 @@ class StreamingModelProvider(srv.ModelProvider):
             raise ValueError("adapters/draft models not supported with "
                              "expert streaming")
         auto = _GOV.budget_bytes is None
+        # (an automatic budget is set below, once what else is resident is
+        # known: the pools start small)
         sess = load_session(
             str(model_path), 2**30 if auto else _GOV.budget_bytes,
             draft_head=_CFG["draft_head"], draft_k=_CFG["draft_k"],
@@ -655,6 +710,9 @@ class StreamingModelProvider(srv.ModelProvider):
                 dec = PipelinedDecoder(
                     sess.adapter, pools, [], k_max=sess.draft_k,
                     plain_fn=sess.adapter.plain)
+            # with an automatic budget, what the memory limit leaves beside the
+            # trunk and the head is the most the pools may take; they start at
+            # what the first request's estimate would give them (on_request)
             max_budget, start = _GOV.initial_budget(pools)
             t1 = time.perf_counter()
             got = resize_pools(pools, start)

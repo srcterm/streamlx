@@ -1103,6 +1103,10 @@ class Controllers(unittest.TestCase):
         self.assertEqual(kc.copy_width(5, 0), 0)
 
     def test_vlm_drafter_pending_trim_and_patched_attrs(self):
+        """VlmDrafter.prime_pairs keeps the last _keep rows primed (checked:
+        their values and the _drop offset; not that an oversized chunk's own
+        buffer is let go), and patched_attrs restores what it set, also when
+        the body raises or a later attribute cannot be set."""
         from streamlx.pipeline_adapters import VlmDrafter, patched_attrs
 
         d = object.__new__(VlmDrafter)
@@ -1118,7 +1122,7 @@ class Controllers(unittest.TestCase):
         cat = mx.concatenate(d._pending_parts(), axis=1).reshape(-1).tolist()
         self.assertEqual(cat, [4, 5, 6, 7, 8])
         self.assertEqual(d._drop, 1)
-        # Oversized chunk detaches cleanly to keep rows with _drop == 0
+        # An oversized chunk leaves only its last _keep rows, _drop back at 0
         d.prime_pairs(mx.arange(10, 22).reshape(1, 12, 1))
         cat2 = mx.concatenate(d._pending_parts(), axis=1).reshape(-1).tolist()
         self.assertEqual(cat2, [17, 18, 19, 20, 21])

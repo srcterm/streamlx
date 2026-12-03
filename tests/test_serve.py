@@ -341,7 +341,46 @@ class CacheGrowth(unittest.TestCase):
         self.assertIsNone(sess.drafter)
         self.assertEqual(sess.draft_k, 0)
 
+    def test_load_streaming_model_closes_what_it_opened(self):
+        """A streaming load that fails once the model is built closes the
+        model's own readers and, once it is open, the expert reader, then
+        raises: load_session's cleanup starts only after it returns, and
+        serve loads again on the next request."""
+        from unittest import mock
+
+        from streamlx import integrate
+
+        closed = []
+        model = types.SimpleNamespace(layers=[],
+                                      close=lambda: closed.append("model"))
+        reader = types.SimpleNamespace(close=lambda: closed.append("reader"))
+
+        def loader(_dir, tokenizer_config=None, model_config=None):
+            return model, object()
+
+        with mock.patch.object(integrate, "SafetensorsIndex",
+                               side_effect=OSError("bad header")):
+            with self.assertRaises(OSError):
+                integrate.load_streaming_model("/fake/model", 2**30, k=2,
+                                               loader=loader)
+        self.assertEqual(closed, ["model"])
+        closed.clear()
+        with mock.patch.object(integrate, "SafetensorsIndex"), \
+                mock.patch.object(integrate, "ExpertReader",
+                                  return_value=reader), \
+                mock.patch.object(integrate, "_wrap_moe_layers",
+                                  side_effect=RuntimeError("wrap failed")):
+            with self.assertRaises(RuntimeError):
+                integrate.load_streaming_model("/fake/model", 2**30, k=2,
+                                               loader=loader)
+        self.assertEqual(closed, ["model", "reader"])
+
     def test_load_failure_preserves_auto_budget(self):
+        """A load that fails once its session is up (here the first pool
+        resize) closes the session and leaves budget_bytes unset, so the
+        next load computes the automatic budget again from the same start.
+        (The budget was committed last before MemoryGovernor too: that part
+        guards the order.)"""
         from unittest import mock
 
         from streamlx import session
@@ -405,6 +444,10 @@ class CacheGrowth(unittest.TestCase):
             serve._STATE.update(old_state)
 
     def test_pipelined_ignores_progress_callback_return_value(self):
+        """The pipelined path reports prefill progress through the request's
+        prompt_progress_callback, and what the callback returns (here True)
+        is not taken as a new chunk plan: the tokens are stock greedy's and
+        the last report is the whole prompt."""
         ck = toy.Checkpoint()
         self.addCleanup(ck.close)
         seq, _ = toy.greedy(ck.ref, PROMPT, 4)

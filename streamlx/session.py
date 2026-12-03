@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
-from .integrate import load_streaming_model, prefill_cache
+from .integrate import _close_all, load_streaming_model, prefill_cache
 from .pipeline_adapters import (
     adapter_for,
     default_draft,
@@ -20,17 +20,6 @@ from .pipeline_adapters import (
 # Each chunk's expert sweep reads ~every expert once, so prefill bytes scale
 # ~1/chunk. 4096 halves 2048's reads for modest peak memory.
 PREFILL_STEP = 4096
-
-
-def _close_all(*objs) -> None:
-    """Call idempotent .close() on each object, ignoring missing methods."""
-    for obj in objs:
-        fn = getattr(obj, "close", None)
-        if callable(fn):
-            try:
-                fn()
-            except Exception:  # noqa: BLE001 — never mask an earlier load error
-                pass
 
 
 @dataclass
