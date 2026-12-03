@@ -26,15 +26,11 @@ from .stindex import SafetensorsIndex, TensorLoc
 
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
-try:
-    _MAX_IOV = min(512, os.sysconf("SC_IOV_MAX"))
-except (ValueError, OSError):
-    _MAX_IOV = 512
 _SCRATCH = threading.local()
 
 
-def _discard(n: int) -> memoryview:
-    """Per-worker scratch view for gap bytes coalesced inside one preadv."""
+def _scratch(n: int) -> memoryview:
+    """Per-worker scratch view for reading a multi-piece span in one preadv."""
     buf = getattr(_SCRATCH, "buf", None)
     if buf is None or len(buf) < n:
         buf = _SCRATCH.buf = bytearray(n)
@@ -114,27 +110,23 @@ class ExpertReader:
         return spans
 
     def _plan_into(self, requests, merge_gap: int = 0):
-        """requests: [(path, off, n, buf)] -> spans
-        [(path, off, n, items, has_gap)] where each item is a writable view or
-        an int gap length to discard. Adjacent ranges (and gaps <= merge_gap)
-        coalesce into one scatter-gather preadv."""
+        """requests: [(path, off, n, buf)] -> spans [(path, off, n, items)]
+        where each item is a writable view or an int gap length to skip.
+        Adjacent ranges (and gaps <= merge_gap) coalesce into one span read
+        with a single preadv."""
         spans = []
         for path, off, n, buf in sorted(requests, key=lambda r: (r[0], r[1])):
             if spans:
-                s_path, s_off, s_n, items, has_gap = spans[-1]
+                s_path, s_off, s_n, items = spans[-1]
                 gap = off - (s_off + s_n)
-                need = 2 if gap > 0 else 1
                 if (path == s_path and 0 <= gap <= merge_gap
-                        and (off + n) - s_off <= self.max_span
-                        and len(items) + need <= _MAX_IOV):
+                        and (off + n) - s_off <= self.max_span):
                     if gap > 0:
                         items.append(gap)
-                        has_gap = True
                     items.append(buf)
-                    spans[-1] = (s_path, s_off, (off + n) - s_off,
-                                 items, has_gap)
+                    spans[-1] = (s_path, s_off, (off + n) - s_off, items)
                     continue
-            spans.append((path, off, n, [buf], False))
+            spans.append((path, off, n, [buf]))
         return spans
 
     def read_ranges(self, requests, convert, wait=None) -> dict:
@@ -190,24 +182,34 @@ class ExpertReader:
         return out
 
     def read_into(self, requests, wait=None, merge_gap: int = 0) -> None:
-        """[(path, off, n, buffer)]: each range read straight into `buffer`,
-        a writable view of the n bytes of memory it belongs in. Contiguous
-        ranges (and gaps <= merge_gap, discarded via per-thread scratch)
-        coalesce into scatter-gather preadv calls. Returns once all are in;
-        `wait` as in read_ranges. When a read fails (or `wait` raises) it
-        raises only once no range is still being written: what the buffers
-        hold then is the caller's to throw away."""
+        """[(path, off, n, buffer)]: each range read into `buffer`, a writable
+        byte view of the n bytes it belongs in. Contiguous ranges (and gaps <=
+        merge_gap) coalesce into one single-buffer preadv: single-piece spans
+        read straight into `buffer` (zero copy), while multi-piece spans read
+        once into per-thread scratch and copy out each piece (F_NOCACHE on
+        macOS serializes multi-iovec preadv as one device read per iovec).
+        Returns once all are in; `wait` as in read_ranges. When a read fails
+        (or `wait` raises) it raises only once no range is still being written:
+        what the buffers hold then is the caller's to throw away."""
         if not requests:
             return
         spans = self._plan_into(requests, merge_gap)
 
         def read_span(span):
-            path, off, n, items, has_gap = span
-            iovs = ([_discard(x) if isinstance(x, int) else x for x in items]
-                    if has_gap else items)
-            got = os.preadv(self._fd(path), iovs, off)
+            path, off, n, items = span
+            one = len(items) == 1
+            buf = items[0] if one else _scratch(n)
+            got = os.preadv(self._fd(path), [buf], off)
             if got != n:
                 raise OSError(f"short read {got}/{n} at {off} of {path}")
+            if not one:
+                pos = 0
+                for x in items:
+                    if isinstance(x, int):
+                        pos += x
+                    else:
+                        x[:] = buf[pos:pos + len(x)]
+                        pos += len(x)
             return n, 1
 
         def read_bucket(bucket):

@@ -640,6 +640,9 @@ class StreamingSwitchMLP:
         missing = [e for e in range(self.n_experts) if e not in self.id2slot]
         if not missing:
             return 0
+        # Pop slots in ascending order so consecutive missing experts land in
+        # consecutive slots and coalesce into single-buffer zero-copy reads.
+        self.free.sort(reverse=True)
         for e in missing:
             self._take_slot_for(e)
         t0 = time.perf_counter()

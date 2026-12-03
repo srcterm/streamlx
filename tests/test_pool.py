@@ -181,7 +181,7 @@ class WholeModel(unittest.TestCase):
 
 class ReadIntoCoalesce(unittest.TestCase):
     """read_into coalesces contiguous and near-contiguous ranges into
-    scatter-gather preadv calls without corrupting destination buffers."""
+    single-buffer preadv calls without corrupting destination buffers."""
 
     def test_contiguous_and_gap_merge(self):
         import tempfile
@@ -220,6 +220,46 @@ class ReadIntoCoalesce(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_spans_read_with_one_buffer(self):
+        """Every preadv uses a single buffer (F_NOCACHE on macOS serializes
+        multi-iovec reads); single-piece spans still read zero-copy directly
+        into the caller's buffer."""
+        import tempfile
+        from streamlx.reader import ExpertReader
+
+        data = bytes((i * 131 + 7) & 0xFF for i in range(64 * 1024))
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            reader = ExpertReader(index=None, workers=2, merge_gap=4096)
+            try:
+                ranges = [(0, 1000), (1000, 1500), (4000, 1000), (20000, 1000)]
+                bufs = [bytearray(n) for _, n in ranges]
+                views = [memoryview(b) for b in bufs]
+                reqs = [(path, off, n, v)
+                        for (off, n), v in zip(ranges, views)]
+                seen: list[tuple[int, int, object]] = []
+                real_preadv = os.preadv
+
+                def spy(fd, iovs, off):
+                    seen.append((off, len(iovs), iovs[0]))
+                    return real_preadv(fd, iovs, off)
+
+                with mock.patch("os.preadv", spy):
+                    reader.read_into(reqs, merge_gap=4096)
+
+                seen.sort(key=lambda t: t[0])
+                self.assertEqual([n_iov for _, n_iov, _ in seen], [1, 1])
+                # Single-piece span at 20000 reads straight into caller's view
+                self.assertIs(seen[1][2], views[3])
+                for (off, n), b in zip(ranges, bufs):
+                    self.assertEqual(bytes(b), data[off:off + n])
+            finally:
+                reader.close()
+        finally:
+            os.unlink(path)
+
     def test_fill_coalesces_syscalls(self):
         ck = toy.Checkpoint()
         try:
@@ -227,11 +267,40 @@ class ReadIntoCoalesce(unittest.TestCase):
             reader = next(iter(pools.values())).reader
             r0 = reader.reads
             every = sum(p.n_experts * p.expert_bytes for p in pools.values())
-            resize_pools(pools, every)
+            iov_counts: list[int] = []
+            real_preadv = os.preadv
+
+            def spy(fd, iovs, off):
+                iov_counts.append(len(iovs))
+                return real_preadv(fd, iovs, off)
+
+            with mock.patch("os.preadv", spy):
+                resize_pools(pools, every)
             uncoalesced = sum(p.n_experts * len(p.projs) * len(p.parts)
                               for p in pools.values())
             self.assertLess(reader.reads - r0, uncoalesced // 4)
+            self.assertTrue(iov_counts)
+            self.assertEqual(set(iov_counts), {1})
+            # Ascending slot allocation merges every full tensor into 1 request
+            for p in pools.values():
+                self.assertEqual([p.id2slot[e] for e in range(p.n_experts)],
+                                 list(range(p.n_experts)))
+                self.assertEqual(
+                    len(p.slot_requests(list(range(p.n_experts)))),
+                    len(p.projs) * len(p.parts))
             self.assertEqual(toy.wrong_slots(ck.ref, pools), [])
+
+            # Partial pool grown to hold all experts also merges remaining runs
+            _, pools2 = ck.streaming(8)
+            p2 = pools2[0]
+            p2.ensure([2, 5])
+            p2.resize(p2.n_experts)
+            missing = [e for e in range(p2.n_experts) if e not in p2.id2slot]
+            p2.fill()
+            n_tensors = len(p2.projs) * len(p2.parts)
+            self.assertLess(len(p2.slot_requests(missing)),
+                            (len(missing) * n_tensors) // 4)
+            self.assertEqual(toy.wrong_slots(ck.ref, {0: p2}), [])
         finally:
             ck.close()
 
@@ -332,6 +401,64 @@ class ExpertSweep(unittest.TestCase):
                     if prefill_ids:
                         self.assertGreater(
                             sum(p.sweep_resident for p in pools.values()), 0)
+
+    def test_recycled_slabs_and_sparse_sorted_resident_bit_exact(self):
+        """Bit-exact vs stock when both new sweep paths fire: recycled
+        mini-slabs read straight into MLX storage, and sparse resident gather
+        under the sorted gather kernel."""
+        prompt = toy.prompt(64)
+        want = self.ck.ref(mx.array([prompt]),
+                           cache=make_prompt_cache(self.ck.ref))
+        mx.eval(want)
+
+        m, pools = self.ck.streaming(24)
+        for p in pools.values():
+            p.ensure([0, 1, 2, 3])
+
+        recycled = 0
+        sparse_rows: list[int] = []
+        orig_read = {}
+        orig_view = {}
+        for l, p in pools.items():
+            m.model.layers[l].mlp.switch_mlp.sweep_batch = 2
+            slab_ids: set[int] = set()
+            r0, v0 = p.read_slab, p.view_slab
+            orig_read[l], orig_view[l] = r0, v0
+
+            def wrap_read(r0=r0, slab_ids=slab_ids):
+                def _read(ids, slab=None):
+                    nonlocal recycled
+                    if slab is not None:
+                        recycled += 1
+                    res = r0(ids, slab)
+                    slab_ids.add(id(res))
+                    return res
+                return _read
+
+            def wrap_view(p=p, v0=v0, slab_ids=slab_ids):
+                def _view(slab):
+                    if slab is not p.pool and id(slab) not in slab_ids:
+                        sparse_rows.append(
+                            next(iter(slab.values()))["weight"].shape[0])
+                    return v0(slab)
+                return _view
+
+            p.read_slab = wrap_read()
+            p.view_slab = wrap_view()
+
+        try:
+            got = m(mx.array([prompt]), cache=make_prompt_cache(m))
+            mx.eval(got)
+        finally:
+            for l, p in pools.items():
+                p.read_slab = orig_read[l]
+                p.view_slab = orig_view[l]
+
+        self.assertTrue(mx.array_equal(got, want))
+        self.assertEqual(toy.wrong_slots(self.ck.ref, pools), [])
+        self.assertGreater(recycled, 0)
+        self.assertGreaterEqual(len(sparse_rows), 2)
+        self.assertTrue(any(r >= 2 for r in sparse_rows))
 
     def test_slabs_released_before_next_layer_readahead(self):
         import gc

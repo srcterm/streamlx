@@ -107,7 +107,10 @@ class _GlobalCtx:
 class _LocalCtx:
     """Fixed-size ring KV cache for a local (windowed) draft layer. Slots
     [0..window) hold the sliding context; [window..window+block) hold the
-    temporary block keys during propose (zero concatenation)."""
+    temporary block keys during propose (zero concatenation). Once the ring
+    wraps, SDPA reduces the same keys/values in slot order rather than
+    chronological order, which can differ by ~1 ULP in draft proposals
+    (verified target outputs are unaffected)."""
 
     def __init__(self, window: int, block: int):
         self.window = window

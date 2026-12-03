@@ -99,7 +99,9 @@ class SyntheticDraftHead(unittest.TestCase):
                     text=SimpleNamespace(final_logit_softcapping=30.0,
                                          unpadded_vocab_size=vocab))
                 emb = nn.Embedding(vocab, cfg["hidden_size"])
-                self.lm_head = nn.Linear(cfg["hidden_size"], vocab, bias=False)
+                self.lm_head = nn.QuantizedLinear.from_linear(
+                    nn.Linear(cfg["hidden_size"], vocab, bias=False),
+                    group_size=64, bits=4)
                 mx.eval(emb.parameters(), self.lm_head.parameters())
                 self.model = SimpleNamespace(
                     language_model=SimpleNamespace(embed=emb))
@@ -112,6 +114,7 @@ class SyntheticDraftHead(unittest.TestCase):
                                 dict(tree_flatten(head.parameters())))
             m = FakeModel()
             drafter = Inkling2Draft(m, d, bits=None)
+            self.assertTrue(drafter._quantized)
             # Chunk longer than local window (16 + 3 = 19)
             taps = mx.random.normal((1, 40, 2 * cfg["hidden_size"]),
                                     key=mx.random.key(0)).astype(mx.bfloat16)
