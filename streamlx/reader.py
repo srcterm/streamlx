@@ -27,6 +27,10 @@ from .stindex import SafetensorsIndex, TensorLoc
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
 _SCRATCH = threading.local()
+# A merged span is read through the per-worker scratch and copied out, so
+# merging stops at this size (one range alone, up to max_span, reads
+# straight into its buffer): bounds each worker's scratch and the copies.
+_MERGE_MAX = 2 * 1024 * 1024
 
 
 def _scratch(n: int) -> memoryview:
@@ -113,14 +117,15 @@ class ExpertReader:
         """requests: [(path, off, n, buf)] -> spans [(path, off, n, items)]
         where each item is a writable view or an int gap length to skip.
         Adjacent ranges (and gaps <= merge_gap) coalesce into one span read
-        with a single preadv."""
+        with a single preadv, up to _MERGE_MAX bytes."""
         spans = []
         for path, off, n, buf in sorted(requests, key=lambda r: (r[0], r[1])):
             if spans:
                 s_path, s_off, s_n, items = spans[-1]
                 gap = off - (s_off + s_n)
                 if (path == s_path and 0 <= gap <= merge_gap
-                        and (off + n) - s_off <= self.max_span):
+                        and (off + n) - s_off <= min(self.max_span,
+                                                     _MERGE_MAX)):
                     if gap > 0:
                         items.append(gap)
                     items.append(buf)

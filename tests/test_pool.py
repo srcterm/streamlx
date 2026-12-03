@@ -260,6 +260,51 @@ class ReadIntoCoalesce(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_merged_spans_capped(self):
+        """A merged span is read through the per-worker scratch, so merging
+        stops at _MERGE_MAX: adjacent ranges that together exceed it read
+        zero-copy into their own buffers, while smaller ones still merge."""
+        import tempfile
+        from streamlx.reader import _MERGE_MAX, ExpertReader
+
+        big, small = _MERGE_MAX // 2 + 4096, 64 * 1024
+        ranges = [(0, big), (big, big)] + [
+            (2 * big + 4096 + i * small, small) for i in range(4)]
+        data = os.urandom(ranges[-1][0] + small)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            reader = ExpertReader(index=None, workers=2)
+            try:
+                bufs = [bytearray(n) for _, n in ranges]
+                views = [memoryview(b) for b in bufs]
+                reqs = [(path, off, n, v)
+                        for (off, n), v in zip(ranges, views)]
+                seen: list[tuple[int, int, object]] = []
+                real_preadv = os.preadv
+
+                def spy(fd, iovs, off):
+                    seen.append((off, len(iovs), iovs[0]))
+                    return real_preadv(fd, iovs, off)
+
+                with mock.patch("os.preadv", spy):
+                    reader.read_into(reqs)
+
+                seen.sort(key=lambda t: t[0])
+                # the two large ranges alone and zero-copy, the four small
+                # ones merged into one read
+                self.assertEqual([(off, n_iov) for off, n_iov, _ in seen],
+                                 [(0, 1), (big, 1), (2 * big + 4096, 1)])
+                self.assertIs(seen[0][2], views[0])
+                self.assertIs(seen[1][2], views[1])
+                for (off, n), b in zip(ranges, bufs):
+                    self.assertEqual(bytes(b), data[off:off + n])
+            finally:
+                reader.close()
+        finally:
+            os.unlink(path)
+
     def test_fill_coalesces_syscalls(self):
         ck = toy.Checkpoint()
         try:
