@@ -647,7 +647,12 @@ class StreamingSwitchMLP:
             self._take_slot_for(e)
         t0 = time.perf_counter()
         try:
-            self.reader.read_into(self.slot_requests(missing))
+            # Tiny GPU jobs while the fill reads: a GPU idle for a couple of
+            # seconds lets macOS unwire the model, and the fill's page-cache
+            # reads then push it into the compressor, which the first prefill
+            # pays to undo (Inkling-2-Mini: 10-16 GiB, 1.6 s of 9.4).
+            self.reader.read_into(self.slot_requests(missing),
+                                  wait=keepalive_wait if KEEPALIVE else None)
         except BaseException:
             self.forget(missing)       # no read is still writing them
             raise
