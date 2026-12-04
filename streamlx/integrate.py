@@ -175,7 +175,7 @@ class StreamingSwitchGLU(nn.Module):
         p = self.pool
         if not p.holds_all():
             return None
-        key = p.slot_table.tobytes()
+        key = p._slot_ver
         if key != self._slots_key:
             self._slots_mx, self._slots_key = mx.array(p.slot_table), key
         return self._slots_mx
@@ -275,8 +275,13 @@ class StreamingSwitchGLU(nn.Module):
                                 weights=_pick(w, miss_pos))
 
         y = mx.concatenate([y_hit, y_miss], axis=-2)
-        inv = np.argsort(np.array(hit_pos + miss_pos, dtype=np.uint32))
-        return mx.take(y, mx.array(inv.astype(np.uint32)), axis=-2)
+        if hit_pos[-1] > miss_pos[0]:
+            order = hit_pos + miss_pos
+            inv = [0] * len(order)
+            for dst, src in enumerate(order):
+                inv[src] = dst
+            y = mx.take(y, mx.array(inv, dtype=mx.uint32), axis=-2)
+        return y
 
     def _stream_forward(self, x: mx.array, idx: np.ndarray,
                         rows: dict, w=None) -> mx.array:
@@ -315,10 +320,12 @@ class StreamingSwitchGLU(nn.Module):
                                            escales=self._esc([[[e]]]),
                                            weights=_pick(w, [i])))
         y = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=-2)
-        order = res + own
-        if order != sorted(order):
-            inv = np.argsort(np.array(order, dtype=np.uint32))
-            y = mx.take(y, mx.array(inv.astype(np.uint32)), axis=-2)
+        if res and own and res[-1] > own[0]:
+            order = res + own
+            inv = [0] * len(order)
+            for dst, src in enumerate(order):
+                inv[src] = dst
+            y = mx.take(y, mx.array(inv, dtype=mx.uint32), axis=-2)
         if KEEPALIVE:
             mx.async_eval(y)         # as the decode path: GPU starts now
         return y
@@ -799,9 +806,19 @@ def _tap_router(mlp, sw, pool) -> None:
     cls = getattr(type(gate), "_streamlx_base", type(gate))
     if "Linear" in cls.__name__:
         pool.router = lambda x: cls.__call__(gate, x)    # (not reported)
+        pool._tap_y = True
     elif gate.weight.dtype in (mx.float32, mx.float16, mx.bfloat16):
-        pool.router = lambda x: (x.astype(mx.float32)
-                                 @ gate.weight.astype(mx.float32).T)
+        # Cache gate.weight.T in native dtype (invalidated if weight changes),
+        # avoiding a per-token FP32 cast and transpose of [E, D].
+        cached = [None, None]
+
+        def _gate_logits(x, _g=gate, _c=cached):
+            w = _g.weight
+            if _c[0] is not w:
+                _c[0], _c[1] = w, w.T
+            return x.astype(w.dtype) @ _c[1]
+
+        pool.router = _gate_logits
     else:
         return
     gate._streamlx_pool = weakref.ref(pool)
@@ -809,10 +826,11 @@ def _tap_router(mlp, sw, pool) -> None:
         sub = _TAPPED.get(cls)
         if sub is None:
             def __call__(self, x, *args, **kwargs):
+                y = cls.__call__(self, x, *args, **kwargs)
                 to = self._streamlx_pool()
                 if to is not None:
-                    to.saw(x)
-                return cls.__call__(self, x, *args, **kwargs)
+                    to.saw(x, y)
+                return y
 
             sub = _TAPPED[cls] = type(cls.__name__, (cls,), {
                 "__call__": __call__, "_streamlx_base": cls,

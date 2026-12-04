@@ -141,6 +141,22 @@ class Exact(unittest.TestCase):
         finally:
             gc.enable()
 
+    def test_linear_router_not_recomputed(self):
+        """A Linear router's output is captured directly by _tap_router so
+        router_logits() never runs a redundant second router matmul."""
+        with _evict("rank"):
+            m, pools = self.ck.streaming(6)
+            for p in pools.values():
+                self.assertTrue(p._tap_y)
+                p.router = mock.Mock(
+                    side_effect=AssertionError("redundant router matmul"))
+            seq, logits = toy.greedy(m, PROMPT, 8)
+        self.assertEqual(seq, self.seq[:len(seq)])
+        for got, want in zip(logits, self.want):
+            self.assertTrue(mx.array_equal(got, want))
+        self.assertTrue(all(p.ranked and p.worth is not None
+                            for p in pools.values()))
+
 
 class Pool(unittest.TestCase):
     """pool.rank and ensure(routed=...) on one layer's pool of 6 slots."""

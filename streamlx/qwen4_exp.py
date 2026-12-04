@@ -26,7 +26,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,24 +71,60 @@ class _PreadRows:
 
     def __init__(self, store, workers: int = 32):
         self._ahead = None      # (sorted row ids, their rows, the reads)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._inflight: set = set()
         if _PreadRows._ex is None:
             _PreadRows._ex = ThreadPoolExecutor(max_workers=workers,
                                                 thread_name_prefix="ple-rows")
         self.workers = workers
         fds, self.starts, self.parts = {}, [], []
-        for start, _end, arrays in store._shards:
-            parts = []
-            for name in store._tensor_names:
-                a = arrays[name]
-                fd = fds.get(a.filename)
-                if fd is None:
-                    fd = fds[a.filename] = open_nocache(a.filename)
-                parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
-                              a.dtype))
-            self.starts.append(start)
-            self.parts.append(parts)
+        try:
+            for start, _end, arrays in store._shards:
+                parts = []
+                for name in store._tensor_names:
+                    a = arrays[name]
+                    fd = fds.get(a.filename)
+                    if fd is None:
+                        fd = fds[a.filename] = open_nocache(a.filename)
+                    parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
+                                  a.dtype))
+                self.starts.append(start)
+                self.parts.append(parts)
+        except BaseException:
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
         self.starts = np.array(self.starts)
         self.cols = [arrays[name].shape[1] for name in store._tensor_names]
+        self._fds = list(fds.values())
+
+    def _forget(self, fut) -> None:
+        with self._lock:
+            self._inflight.discard(fut)
+
+    def close(self) -> None:
+        """Stop accepting work, drain all outstanding reads, then close the
+        shard file descriptors opened by this reader."""
+        with self._lock:
+            self._closed = True
+            self._ahead = None
+            pending = list(self._inflight)
+            fds, self._fds = self._fds, []
+        if pending:
+            wait(pending)
+            # wait() returns before the futures' done-callbacks (_forget) have
+            # run: drop them here, so a closed reader holds no read
+            with self._lock:
+                self._inflight.difference_update(pending)
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _start(self, ids):
         """(rows, reads): the arrays the rows of `ids` are being read into."""
@@ -99,23 +136,49 @@ class _PreadRows:
 
         def read(lo, hi):
             for i in range(lo, hi):
-                for out, (fd, off, n, dt) in zip(outs, self.parts[shard[i]]):
-                    out[i] = np.frombuffer(os.pread(fd, n, off + local[i] * n),
-                                           dt)
+                for out, (fd, off, n, _dt) in zip(outs, self.parts[shard[i]]):
+                    view = memoryview(out[i]).cast("B")
+                    base = off + local[i] * n
+                    pos = 0
+                    while pos < n:
+                        got = os.preadv(fd, [view[pos:]], base + pos)
+                        if got <= 0:
+                            raise OSError(f"short PLE read {pos}/{n}")
+                        pos += got
 
         step = max(1, -(-ids.size // (4 * self.workers)))
-        return outs, [self._ex.submit(read, lo, min(ids.size, lo + step))
-                      for lo in range(0, ids.size, step)]
+        futs = []
+        try:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("I/O operation on closed PLE reader")
+                try:
+                    for lo in range(0, ids.size, step):
+                        futs.append(self._ex.submit(
+                            read, lo, min(ids.size, lo + step)))
+                finally:
+                    self._inflight.update(futs)
+        finally:
+            for f in futs:
+                f.add_done_callback(self._forget)
+        return outs, futs
 
     def ahead(self, row_ids) -> None:
         ids = np.unique(np.asarray(row_ids, dtype=np.int64).reshape(-1))
-        self._ahead = (ids, *self._start(ids))
+        outs, reads = self._start(ids)
+        with self._lock:
+            if not self._closed:
+                self._ahead = (ids, outs, reads)
 
     def __call__(self, row_ids):
+        with self._lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed PLE reader")
+            ahead = self._ahead
         ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
         at = None
-        if self._ahead is not None and ids.size and self._ahead[0].size:
-            have, outs, reads = self._ahead
+        if ahead is not None and ids.size and ahead[0].size:
+            have, outs, reads = ahead
             at = np.minimum(np.searchsorted(have, ids), have.size - 1)
             if not (have[at] == ids).all():
                 at = None
@@ -157,8 +220,9 @@ def _ple_layers(layers) -> list:
 def _ple_ahead(layers, ids, cache) -> None:
     """Start the row reads the PLE layers will make for token ids `ids`
     [1, T], the next tokens of `cache`'s sequence: the row ids by each
-    embedding's own hashing of its context and these tokens, so the reads
-    run while the layers below compute."""
+    embedding's own hashing of its context and these tokens, batched into one
+    eval so the reads run while the layers below compute."""
+    pending = []
     for i, layer in layers:
         emb = layer.ple.ple_embedding
         table = emb.ngram_embedding
@@ -170,7 +234,12 @@ def _ple_ahead(layers, ids, cache) -> None:
             emb(ids, _Context(None if cache is None else cache[i]))
         finally:
             emb.ngram_embedding = table
-        rows.ahead(np.asarray(rec.ids))     # a sync on a few integer ops
+        if rec.ids is not None:
+            pending.append((rows, rec.ids))
+    if pending:
+        mx.eval(*(r_ids for _, r_ids in pending))
+        for rows, r_ids in pending:
+            rows.ahead(np.asarray(r_ids))
 
 
 class _ScaledRows:
@@ -212,6 +281,15 @@ class Qwen4ExpText(nn.Module):
             k: getattr(lm.args, k)
             for k in ("hidden_size", "num_hidden_layers", "vocab_size",
                       "num_experts_per_tok", "num_experts")})
+        object.__setattr__(self, "_ple", _ple_layers(self.layers))
+
+    def close(self) -> None:
+        """Close file descriptors opened by any offloaded PLE row readers."""
+        for _, layer in self._ple:
+            table = layer.ple.ple_embedding.ngram_embedding
+            rows = getattr(getattr(table, "table", table), "_read_rows", None)
+            if isinstance(rows, _PreadRows):
+                rows.close()
 
     @property
     def layers(self):
@@ -222,8 +300,8 @@ class Qwen4ExpText(nn.Module):
 
     def forward(self, inputs, cache=None, **kw):
         """The language model's forward, its PLE rows read from the start."""
-        if getattr(inputs, "ndim", 0) == 2:
-            _ple_ahead(_ple_layers(self.layers), inputs, cache)
+        if getattr(inputs, "ndim", 0) == 2 and self._ple:
+            _ple_ahead(self._ple, inputs, cache)
         return self.language_model(inputs, cache=cache, **kw)
 
     def __call__(self, inputs, cache=None, **kw):
@@ -258,10 +336,15 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
             vu.load_config = orig
     lm = vlm.language_model
     lm._supports_batch_invariant_decode = lambda: False
-    _ple_rows(lm, root)
-    tok = load_tokenizer(root, tokenizer_config_extra=tokenizer_config or {},
-                         eos_token_ids=cfg.get("eos_token_id"))
-    return Qwen4ExpText(lm), tok
+    text = Qwen4ExpText(lm)
+    try:
+        _ple_rows(lm, root)
+        tok = load_tokenizer(root, tokenizer_config_extra=tokenizer_config or {},
+                             eos_token_ids=cfg.get("eos_token_id"))
+    except BaseException:
+        text.close()
+        raise
+    return text, tok
 
 
 def load_head(model_dir, model):

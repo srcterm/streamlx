@@ -18,8 +18,6 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED
-from concurrent.futures import wait as _wait_all
 
 import mlx.core as mx
 import numpy as np
@@ -77,12 +75,35 @@ class _GpuKeepalive:
         self._inflight: list = []
 
     def wait(self, futures, first: bool = False) -> None:
-        when = FIRST_COMPLETED if first else ALL_COMPLETED
-        while True:
-            done, pending = _wait_all(futures, timeout=_KEEPALIVE_PERIOD_S,
-                                      return_when=when)
-            if not pending or (first and done):
+        futs = list(dict.fromkeys(futures))
+        if not futs:
+            return
+        if first:
+            if any(f.done() for f in futs):
                 return
+            ev = threading.Event()
+            on_done = lambda _f, _e=ev: _e.set()
+            for f in futs:
+                f.add_done_callback(on_done)
+                if ev.is_set():
+                    break
+        else:
+            pending = [f for f in futs if not f.done()]
+            if not pending:
+                return
+            ev = threading.Event()
+            lock = threading.Lock()
+            rem = [len(pending)]
+
+            def on_done(_f, _e=ev, _l=lock, _r=rem):
+                with _l:
+                    _r[0] -= 1
+                    if _r[0] == 0:
+                        _e.set()
+
+            for f in pending:
+                f.add_done_callback(on_done)
+        while not ev.wait(_KEEPALIVE_PERIOD_S):
             y = self._x + 1
             mx.async_eval(y)
             self._inflight.append(y)
@@ -330,12 +351,17 @@ class StreamingSwitchMLP:
         self.SENTINEL = np.uint32(0xFFFFFFFF)
         self.slot_table = np.full(self.n_experts, self.SENTINEL,
                                   dtype=np.uint32)
+        self._slot_ver = 0
+        self._sliced: set[tuple[str, str]] = set()
         # x -> the block's router logits (set at wrap time, None when the
         # router was not found): what rank() is given for a decode token
         self.router = None
-        # the router's input at its last one-token call while the pool
-        # ranks, reported by the router itself (saw), taken by router_logits
+        # True when _tap_router captures Linear router outputs directly in saw()
+        self._tap_y = False
+        # the router's input (or captured logits for Linear gates) at its last
+        # one-token call while the pool ranks, taken once by router_logits()
         self.router_x = None
+        self.router_y = None
         # rank(): each expert's worth from its router's logits (None until a
         # decode call ranks); over the first calls, how often the logits'
         # top-k was the routed set: too seldom and they are not this layer's
@@ -378,6 +404,7 @@ class StreamingSwitchMLP:
             self.evictions += 1
         self.id2slot[e] = slot
         self.slot_table[e] = slot
+        self._slot_ver += 1
         return slot
 
     def rank(self, logits: np.ndarray, routed) -> None:
@@ -421,19 +448,28 @@ class StreamingSwitchMLP:
                 and (RANK_EVICT == "rank" or RANK_EVICT == "auto"
                      and self.fetch_avg >= RANK_MIN_FETCH_S))
 
-    def saw(self, x) -> None:
+    def saw(self, x, y=None) -> None:
         """The router was called on x (reported by the router itself, see
-        integrate._tap_router): a one-token input is kept while the pool
+        integrate._tap_router): a one-token call is kept while the pool
         ranks, for router_logits(), whoever called the router (the block,
         the fused visit, a pipeline adapter) and whatever the experts are
-        given."""
-        self.router_x = (x if x.size == x.shape[-1] and self.ranking()
-                         else None)
+        given. For Linear routers (_tap_y), the output logits `y` are kept
+        directly to avoid a redundant router matmul."""
+        if x.size == x.shape[-1] and self.ranking():
+            if y is not None and self._tap_y:
+                self.router_x, self.router_y = None, y
+            else:
+                self.router_x, self.router_y = x, None
+        else:
+            self.router_x = self.router_y = None
 
     def router_logits(self):
         """The router's logits (lazy, float32) for its last one-token input,
         or None; an input is taken once."""
-        x, self.router_x = self.router_x, None
+        x, y = self.router_x, self.router_y
+        self.router_x = self.router_y = None
+        if y is not None:
+            return y.astype(mx.float32)
         return None if x is None else self.router(x).astype(mx.float32)
 
     def note_reads(self, seconds: float, tokens: int = 1) -> None:
@@ -456,6 +492,7 @@ class StreamingSwitchMLP:
             self.free.append(self.id2slot.pop(e))
             self.slot_table[e] = self.SENTINEL
             self.evictions += 1
+        self._slot_ver += 1
         return n
 
     def ensure(self, ids: list[int], wait=None, routed=None) -> list[int]:
@@ -510,6 +547,7 @@ class StreamingSwitchMLP:
             if slot is not None:
                 self.slot_table[e] = self.SENTINEL
                 self.free.append(slot)
+                self._slot_ver += 1
 
     def _fill_requests(self, pairs: list[tuple[int, int]],
                        target: dict) -> list:
@@ -663,7 +701,60 @@ class StreamingSwitchMLP:
         resident changes, so outputs don't. Call it with nothing in flight
         on the pool (between requests). Returns the new count."""
         n = max(self.min_slots, min(int(n_slots), self.n_experts))
-        if n == self.n_slots:
+        if n == self.n_slots and not self._sliced:
+            return n
+        if not self.id2slot:
+            # Empty pool: replace one tensor at a time (no concatenation copy,
+            # transient peak bounded to a single tensor). On a mid-resize
+            # failure, bring every projection/part to a single consistent slot
+            # count so an immediate forward succeeds without retrying resize().
+            old_n = self.n_slots
+            done: list[tuple[str, str]] = []
+            try:
+                for proj in self.projs:
+                    for part in self.parts:
+                        if ((proj, part) not in self._sliced
+                                and self.pool[proj][part].shape[0] == n):
+                            continue
+                        loc = self.triples_loc[proj][part]
+                        a = mx.zeros((n,) + loc.shape[1:],
+                                     dtype=_DTYPE[loc.dtype])
+                        mx.eval(a)
+                        self.pool[proj][part] = a
+                        self._sliced.discard((proj, part))
+                        done.append((proj, part))
+            except BaseException:
+                if done:
+                    avail = old_n if n > old_n else n
+                    if n > old_n:
+                        for proj, part in done:
+                            loc = self.triples_loc[proj][part]
+                            try:
+                                a = mx.zeros((avail,) + loc.shape[1:],
+                                             dtype=_DTYPE[loc.dtype])
+                                mx.eval(a)
+                                self.pool[proj][part] = a
+                                self._sliced.discard((proj, part))
+                            except BaseException:
+                                break
+                    for proj in self.projs:
+                        for part in self.parts:
+                            t = self.pool[proj][part]
+                            if t.shape[0] > avail:
+                                v = t[:avail]
+                                try:
+                                    mx.eval(v)
+                                except BaseException:
+                                    pass
+                                self.pool[proj][part] = v
+                                self._sliced.add((proj, part))
+                    self.n_slots = avail
+                    self.free = list(range(avail))
+                    self._slot_ver += 1
+                raise
+            self.free = list(range(n))
+            self.n_slots = n
+            self._slot_ver += 1
             return n
         if n < self.n_slots:
             for e in list(self.id2slot)[:max(0, len(self.id2slot) - n)]:
@@ -685,16 +776,27 @@ class StreamingSwitchMLP:
                     a = mx.take(self.pool[proj][part], idx, axis=0)
                     mx.eval(a)
                     self.pool[proj][part] = a
+                    self._sliced.discard((proj, part))
             self.free = free
+            self._slot_ver += 1
+        elif n == self.n_slots:
+            idx = mx.arange(n, dtype=mx.uint32)
+            for proj, part in list(self._sliced):
+                a = mx.take(self.pool[proj][part], idx, axis=0)
+                mx.eval(a)
+                self.pool[proj][part] = a
+                self._sliced.discard((proj, part))
         else:
+            add = n - self.n_slots
             for proj in self.projs:
                 for part in self.parts:
                     old = self.pool[proj][part]
                     a = mx.concatenate(
-                        [old, mx.zeros((n - self.n_slots,) + old.shape[1:],
+                        [old, mx.zeros((add,) + old.shape[1:],
                                        dtype=old.dtype)])
                     mx.eval(a)
                     self.pool[proj][part] = a
+                    self._sliced.discard((proj, part))
             self.free.extend(range(self.n_slots, n))
         self.n_slots = n
         return n

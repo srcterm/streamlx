@@ -178,6 +178,129 @@ class WholeModel(unittest.TestCase):
         self.assertTrue(all(p.n_slots < p.n_experts for p in pools.values()))
         self.assertFalse(all_held(pools))
 
+    def test_resize_empty_and_populated_exact(self):
+        _, pools = self.ck.streaming(4)
+        p = pools[0]
+        v0 = p._slot_ver
+        # Empty-pool grow & shrink use direct allocation fast path
+        self.assertEqual(p.resize(12), 12)
+        self.assertEqual(len(p.free), 12)
+        self.assertGreater(p._slot_ver, v0)
+        self.assertEqual(p.pool[p.projs[0]]["weight"].shape[0], 12)
+        self.assertEqual(p.resize(6), 6)
+        self.assertEqual(len(p.free), 6)
+        # Populated-pool grow & shrink preserve resident expert bytes bit-exact
+        p.ensure([0, 3, 7, 11, 15, 19])
+        self.assertEqual(p.resize(10), 10)
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
+        self.assertEqual(p.resize(4), 4)
+        self.assertEqual(len(p.id2slot), 4)
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
+
+    def test_resize_empty_failure_keeps_pool_usable(self):
+        # 1) Allocation failure while growing 8 -> 12 leaves pool intact at 8
+        _, pools = self.ck.streaming(8)
+        p = pools[0]
+        with mock.patch("streamlx.pool.mx.zeros", side_effect=RuntimeError("oom")):
+            with self.assertRaises(RuntimeError):
+                p.resize(12)
+        self.assertEqual(p.n_slots, 8)
+        self.assertEqual(p.resize(8), 8)
+        self.assertEqual(p.pool[p.projs[0]]["weight"].shape[0], 8)
+        p.ensure([0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p}), [])
+
+        # 2) Eval failure while shrinking 8 -> 4 leaves pool intact at 8
+        _, pools2 = self.ck.streaming(8)
+        p2 = pools2[0]
+        with mock.patch("streamlx.pool.mx.eval", side_effect=RuntimeError("eval")):
+            with self.assertRaises(RuntimeError):
+                p2.resize(4)
+        self.assertEqual(p2.n_slots, 8)
+        for proj in p2.projs:
+            for part in p2.parts:
+                self.assertEqual(p2.pool[proj][part].shape[0], 8)
+        p2.ensure([0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p2}), [])
+
+        # 3) Mid-resize failure after 1st tensor succeeded (grow & shrink)
+        # leaves every projection/part at one consistent slot count so an
+        # immediate forward succeeds without retrying resize().
+        m3, pools3 = self.ck.streaming(8)
+        p3 = pools3[0]
+        real_eval = mx.eval
+        calls = [0]
+
+        def fail_second(*a, **kw):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise RuntimeError("mid-resize")
+            return real_eval(*a, **kw)
+
+        with mock.patch("streamlx.pool.mx.eval", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                p3.resize(12)
+        self.assertEqual(p3.n_slots, 8)
+        self.assertFalse(p3._sliced)
+        self.assertTrue(all(t.shape[0] == 8 for pr in p3.pool.values()
+                            for t in pr.values()))
+        toks = mx.array([[1, 2, 3, 4]])
+        want = self.ck.ref(toks)
+        got3 = m3(toks)
+        mx.eval(want, got3)
+        self.assertTrue(bool(mx.array_equal(got3, want)))
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p3}), [])
+
+        # Persistent failure during grow rollback still leaves uniform 8-row views
+        m3b, pools3b = self.ck.streaming(8)
+        p3b = pools3b[0]
+        calls[0] = 0
+
+        def fail_from_second(*a, **kw):
+            calls[0] += 1
+            if calls[0] >= 2:
+                raise RuntimeError("persistent")
+            return real_eval(*a, **kw)
+
+        with mock.patch("streamlx.pool.mx.eval", side_effect=fail_from_second):
+            with self.assertRaises(RuntimeError):
+                p3b.resize(12)
+        self.assertEqual(p3b.n_slots, 8)
+        self.assertTrue(p3b._sliced)
+        self.assertTrue(all(t.shape[0] == 8 for pr in p3b.pool.values()
+                            for t in pr.values()))
+        got3b = m3b(toks)
+        mx.eval(got3b)
+        self.assertTrue(bool(mx.array_equal(got3b, want)))
+        self.assertEqual(p3b.resize(8), 8)
+        self.assertFalse(p3b._sliced)
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p3b}), [])
+
+        # Mid-shrink failure: immediate forward works before any retry, and
+        # retrying resize(4) while populated compacts views cleanly.
+        m4, pools4 = self.ck.streaming(8)
+        p4 = pools4[0]
+        calls[0] = 0
+        with mock.patch("streamlx.pool.mx.eval", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                p4.resize(4)
+        self.assertEqual(p4.n_slots, 4)
+        self.assertTrue(p4._sliced)
+        self.assertTrue(all(t.shape[0] == 4 for pr in p4.pool.values()
+                            for t in pr.values()))
+        got4 = m4(toks)
+        mx.eval(got4)
+        self.assertTrue(bool(mx.array_equal(got4, want)))
+        self.assertTrue(p4.id2slot)
+        self.assertEqual(p4.resize(4), 4)
+        self.assertFalse(p4._sliced)
+        self.assertTrue(all(t.shape[0] == 4 for pr in p4.pool.values()
+                            for t in pr.values()))
+        self.assertEqual(toy.wrong_slots(self.ck.ref, {0: p4}), [])
+        got4_after = m4(toks)
+        mx.eval(got4_after)
+        self.assertTrue(bool(mx.array_equal(got4_after, want)))
+
 
 class ReadIntoCoalesce(unittest.TestCase):
     """read_into coalesces contiguous and near-contiguous ranges into
@@ -645,6 +768,258 @@ class ExpertSweep(unittest.TestCase):
         # Single expert larger than byte cap -> clamps cleanly to 1
         with mock.patch("streamlx.integrate._SWEEP_BATCH_BYTES", eb // 2):
             self.assertEqual(StreamingSwitchGLU(pools[0]).sweep_batch, 1)
+
+
+class Keepalive(unittest.TestCase):
+    def test_event_wait_first_and_all(self):
+        import threading
+        import time
+        from concurrent.futures import Future
+        from streamlx.pool import _GpuKeepalive
+
+        ka = _GpuKeepalive()
+        # Already-done and empty return immediately
+        ka.wait([], first=True)
+        ka.wait([], first=False)
+        f_done = Future()
+        f_done.set_result(1)
+        ka.wait([f_done], first=True)
+        ka.wait([f_done, f_done], first=False)
+
+        # first=True wakes on first completion (including duplicate futures)
+        f1, f2 = Future(), Future()
+
+        def finish():
+            time.sleep(0.005)
+            f1.set_result(1)
+            time.sleep(0.005)
+            f2.set_result(2)
+
+        th = threading.Thread(target=finish)
+        th.start()
+        try:
+            ka.wait([f1, f1, f2], first=True)
+            self.assertTrue(f1.done())
+            ka.wait([f1, f2, f2], first=False)
+            self.assertTrue(f2.done())
+        finally:
+            th.join()
+
+    def test_qwen_ple_close_drains_inflight_reads(self):
+        import importlib.util
+        import os
+        import tempfile
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("mlx_vlm") is None:
+            self.skipTest("needs mlx-vlm")
+        import numpy as np
+        from streamlx.qwen4_exp import _PreadRows
+
+        data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data.tobytes())
+            path = f.name
+        try:
+            arr = SimpleNamespace(filename=path, offset=0, shape=(16, 8),
+                                  dtype=np.dtype(np.uint16))
+            store = SimpleNamespace(_tensor_names=["w"],
+                                    _shards=[(0, 16, {"w": arr})])
+            rows = _PreadRows(store, workers=2)
+            entered = threading.Event()
+            resume = threading.Event()
+            real_preadv = os.preadv
+            errors = []
+
+            def paused_preadv(fd, bufs, off):
+                entered.set()
+                resume.wait(timeout=5.0)
+                try:
+                    return real_preadv(fd, bufs, off)
+                except BaseException as e:
+                    errors.append(e)
+                    raise
+
+            with mock.patch("streamlx.qwen4_exp.os.preadv",
+                            side_effect=paused_preadv):
+                rows.ahead([0, 3, 7])
+                self.assertTrue(entered.wait(timeout=2.0))
+                _, outs, fut_list = rows._ahead
+                closer = threading.Thread(target=rows.close)
+                closer.start()
+                time.sleep(0.02)
+                # close() must wait for the paused worker before closing fds
+                self.assertTrue(closer.is_alive())
+                resume.set()
+                closer.join(timeout=5.0)
+                self.assertFalse(closer.is_alive())
+                for fut in fut_list:
+                    fut.result()
+            self.assertEqual(errors, [])
+            np.testing.assert_array_equal(outs[0], data[[0, 3, 7]])
+            # Closed reader refuses new work and close() is idempotent
+            with self.assertRaises(ValueError):
+                rows.ahead([1])
+            with self.assertRaises(ValueError):
+                rows([1])
+            rows.close()
+        finally:
+            os.unlink(path)
+
+    def test_qwen_ple_close_leaves_nothing_inflight(self):
+        """close() returns holding no read: wait() returns before the reads'
+        done-callbacks (_forget) run, so close() drops what it drained. The
+        callbacks are held here until close() has returned."""
+        import importlib.util
+        import os
+        import tempfile
+        import threading
+        from concurrent.futures import wait
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("mlx_vlm") is None:
+            self.skipTest("needs mlx-vlm")
+        import numpy as np
+        from streamlx.qwen4_exp import _PreadRows
+
+        data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data.tobytes())
+            path = f.name
+        held, go = threading.Event(), threading.Event()
+        try:
+            arr = SimpleNamespace(filename=path, offset=0, shape=(16, 8),
+                                  dtype=np.dtype(np.uint16))
+            store = SimpleNamespace(_tensor_names=["w"],
+                                    _shards=[(0, 16, {"w": arr})])
+            rows = _PreadRows(store, workers=2)
+            forget = rows._forget
+
+            def late_forget(fut):
+                held.wait(timeout=5.0)
+                forget(fut)
+
+            rows._forget = late_forget
+            real_preadv = os.preadv
+
+            def gated_preadv(fd, bufs, off):    # until the callbacks are on
+                go.wait(timeout=5.0)
+                return real_preadv(fd, bufs, off)
+
+            try:
+                # one row, one read: its held callback leaves the executor
+                # (shared, two workers in these tests) a free worker
+                with mock.patch("streamlx.qwen4_exp.os.preadv",
+                                side_effect=gated_preadv):
+                    rows.ahead([3])
+                    _, outs, futs = rows._ahead
+                    go.set()
+                    wait(futs)
+                rows.close()
+                self.assertEqual(rows._inflight, set())
+                np.testing.assert_array_equal(outs[0], data[[3]])
+            finally:
+                held.set()
+                go.set()
+                rows.close()
+        finally:
+            os.unlink(path)
+
+    def test_qwen_ple_hardening_and_module_tree(self):
+        import importlib.util
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("mlx_vlm") is None:
+            self.skipTest("needs mlx-vlm")
+        import mlx.nn as nn
+        import numpy as np
+        from mlx.utils import tree_reduce
+        from streamlx.qwen4_exp import Qwen4ExpText, _PreadRows
+
+        # 1) Partial __init__ failure closes already-opened shard fds
+        data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data.tobytes())
+            path = f.name
+        try:
+            a1 = SimpleNamespace(filename=path, offset=0, shape=(16, 8),
+                                 dtype=np.dtype(np.uint16))
+            a2 = SimpleNamespace(filename=path + ".missing", offset=0,
+                                 shape=(16, 8), dtype=np.dtype(np.uint16))
+            bad_store = SimpleNamespace(_tensor_names=["w"],
+                                        _shards=[(0, 16, {"w": a1}),
+                                                 (16, 32, {"w": a2})])
+            fds0 = set(os.listdir("/dev/fd"))
+            with self.assertRaises(OSError):
+                _PreadRows(bad_store, workers=2)
+            self.assertEqual(set(os.listdir("/dev/fd")) - fds0, set())
+
+            # 2) Partial os.preadv (4 B at a time) loops and reads full rows;
+            #    partial submit failure still clears _inflight via _forget
+            good_store = SimpleNamespace(_tensor_names=["w"],
+                                         _shards=[(0, 16, {"w": a1})])
+            rows = _PreadRows(good_store, workers=2)
+            try:
+                real_preadv = os.preadv
+
+                def short_preadv(fd, bufs, off):
+                    b = bufs[0]
+                    return real_preadv(fd, [b[:min(4, len(b))]], off)
+
+                with mock.patch("streamlx.qwen4_exp.os.preadv",
+                                side_effect=short_preadv):
+                    got = rows([0, 5, 15])
+                np.testing.assert_array_equal(got[0], data[[0, 5, 15]])
+
+                real_submit = rows._ex.submit
+                calls = [0]
+
+                def fail_second(*a, **kw):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        raise RuntimeError("submit fail")
+                    return real_submit(*a, **kw)
+
+                with mock.patch.object(rows._ex, "submit",
+                                       side_effect=fail_second):
+                    with self.assertRaises(RuntimeError):
+                        rows(list(range(16)))
+                rows.close()
+                self.assertEqual(rows._inflight, set())
+            finally:
+                rows.close()
+        finally:
+            os.unlink(path)
+
+        # 3) Qwen4ExpText._ple bypasses nn.Module dict (no double-counting)
+        class _DummyLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ple = nn.Linear(4, 4)
+
+        class _DummyLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = SimpleNamespace(layers=[_DummyLayer()])
+                self.layers = self.model.layers
+                self.args = SimpleNamespace(
+                    hidden_size=4, num_hidden_layers=1, vocab_size=8,
+                    num_experts_per_tok=1, num_experts=2)
+
+        lm = _DummyLM()
+        lm_bytes = tree_reduce(
+            lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc,
+            lm, 0)
+        text = Qwen4ExpText(lm)
+        self.assertNotIn("_ple", text.children())
+        text_bytes = tree_reduce(
+            lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc,
+            text, 0)
+        self.assertEqual(text_bytes, lm_bytes)
 
 
 if __name__ == "__main__":

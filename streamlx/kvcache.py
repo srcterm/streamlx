@@ -536,23 +536,22 @@ def _cls(name: str):
     return obj
 
 
-def _host(a: mx.array) -> tuple[str, np.ndarray]:
-    """(safetensors dtype, host copy); made on the calling thread so the
-    writer thread never touches an mx array."""
+def _host_view(a: mx.array) -> tuple[str, mx.array]:
+    """(safetensors dtype, stored-dtype mx view ready for one batched eval)."""
     tag = _TAGS[a.dtype]
     if a.dtype == mx.bfloat16:
         a = a.view(mx.uint16)
-    return tag, np.array(a)
+    return tag, a
 
 
-def _store(c, prefix: str, start: int, end: int, host: dict) -> dict:
-    """A cache's part of the segment tokens[start:end]: its arrays into
-    `host` under `prefix` (dtype, host copy, the axis it is cut along or
-    None), and its spec. A CacheList's members are stored each their own
-    way, under prefix + their index."""
+def _store(c, prefix: str, start: int, end: int, pending: list) -> dict:
+    """A cache's part of the segment tokens[start:end]: appends lazy
+    (name, dtype, mx view, axis) entries to `pending` so `_save` evaluates
+    every layer's slices in one sync, and returns its spec. A CacheList's
+    members are stored each their own way, under prefix + their index."""
     cls = f"{type(c).__module__}.{type(c).__qualname__}"
     if type(c).__name__ == "CacheList":
-        members = [_store(m, f"{prefix}{j}.", start, end, host)
+        members = [_store(m, f"{prefix}{j}.", start, end, pending)
                    for j, m in enumerate(c.caches)]
         return {"cls": cls, "sliced": all(m["sliced"] for m in members),
                 "members": members}
@@ -566,9 +565,10 @@ def _store(c, prefix: str, start: int, end: int, host: dict) -> dict:
         if axis is None:
             continue
         if isinstance(v, mx.array):
-            host[f"{prefix}{path}"] = (*_host(
+            tag, arr = _host_view(
                 v if not sl else v[..., start:end, :] if axis == -2
-                else v[..., start:end]), axis if sl else None)
+                else v[..., start:end])
+            pending.append((f"{prefix}{path}", tag, arr, axis if sl else None))
         else:
             scalars[path] = v
     meta = getattr(c, "meta_state", "")
@@ -845,8 +845,29 @@ class PagedPromptCache:
         mx.eval([v for c in cache for _, v in tree_flatten(c.state)
                  if isinstance(v, mx.array)])
         host = {"tokens": ("I32", a[start:end].copy(), None)}
-        layers = [_store(c, f"{i}.", start, end, host)
-                  for i, c in enumerate(cache)]
+        layers, pending, pending_bytes = [], [], 0
+        batch_cap = 64 * 2**20
+
+        def flush():
+            nonlocal pending_bytes
+            if not pending:
+                return
+            mx.eval(*(arr for _, _, arr, _ in pending))
+            for j in range(len(pending)):
+                name, tag, arr, axis = pending[j]
+                pending[j] = None
+                host[name] = (tag, np.array(arr), axis)
+            pending.clear()
+            pending_bytes = 0
+
+        for i, c in enumerate(cache):
+            at = len(pending)
+            layers.append(_store(c, f"{i}.", start, end, pending))
+            for _, _, arr, _ in pending[at:]:
+                pending_bytes += arr.nbytes
+            if pending_bytes >= batch_cap:
+                flush()
+        flush()
         if self._sliced_only is None:
             self._sliced_only = all(x["sliced"] for x in layers)
         meta = {"format": FORMAT, "key": key, "prev": prev, "start": start,

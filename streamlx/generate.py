@@ -42,6 +42,7 @@ import mlx.core as mx
 from mlx_lm.generate import generation_stream, wired_limit
 from mlx_lm.models.cache import make_prompt_cache
 
+from streamlx import attention
 from streamlx.integrate import (
     aggregate_stats,
     budget_within,
@@ -156,7 +157,8 @@ def main() -> int:
         if pre >= budget:      # the pools stay: what fits whole is read now
             resize_pools(pools, room)
         done = 0
-        for n in sizes:
+        first_mx = None
+        for i, n in enumerate(sizes):
             chunk = mx.array([ids[done:done + n]])
             done += n
             with prefill_cache(cache):
@@ -165,10 +167,14 @@ def main() -> int:
                 else:
                     logits, h = ad.forward_taps(chunk, cache)
                     context.append(h)
-            mx.eval(logits, context)
+            if i == len(sizes) - 1:
+                first_mx = greedy(logits[0, -1])
+                mx.eval(first_mx, context)
+            else:
+                mx.eval(logits, context)
         if pre < budget:
             resize_pools(pools, budget)
-        first = int(greedy(logits[0, -1]).item())
+        first = int(first_mx.item())
 
         eos = set(tokenizer.eos_token_ids or ())
         detok = tokenizer.detokenizer
@@ -229,7 +235,7 @@ def main() -> int:
         dt = time.time() - t0
 
     st = aggregate_stats(pools)
-    peak = mx.get_peak_memory() / 1e9
+    peak = attention.peak_memory() / 1e9
     print(f"\n--- {n} tokens in {dt:.1f}s = {n/dt:.2f} tok/s | "
           f"model {size:.0f} GB on {ram:.0f} GB RAM | "
           f"peak resident {peak:.1f} GB | "

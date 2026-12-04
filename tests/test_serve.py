@@ -290,6 +290,21 @@ class TokenLogprob(unittest.TestCase):
         for r in serve._host_logprobs(iter(steps)):
             self.assertIsInstance(r.logprobs, mx.array)
 
+    def test_attention_probe_preserves_peak_memory(self):
+        from streamlx import attention
+
+        attention.reset_peak_memory()
+        big = mx.zeros((16 * 1024 * 1024,), dtype=mx.float32)  # 64 MiB
+        mx.eval(big)
+        before = mx.get_peak_memory()
+        del big
+        mx.clear_cache()
+        key = (64, 64, mx.float16, True, "causal")
+        attention._BUILDS.pop(key, None)
+        attention._builds_scores(*key)
+        self.assertGreaterEqual(attention.peak_memory(), before)
+        attention.reset_peak_memory()
+
 
 if __name__ == "__main__":
     unittest.main()

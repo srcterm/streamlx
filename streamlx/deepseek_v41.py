@@ -299,6 +299,12 @@ class V41Adapter(StandardMoEAdapter):
         if self.engram_layers:
             self._eg_pool = ThreadPoolExecutor(2, thread_name_prefix="engram")
 
+    def close(self) -> None:
+        """Shut down the background engram-row executor (idempotent)."""
+        pool, self._eg_pool = self._eg_pool, None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
     # -- cache handles -----------------------------------------------------
     def views(self, cache):
         """The core's per-layer cache list for the model's one cache."""

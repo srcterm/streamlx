@@ -109,6 +109,10 @@ _LK_MIN = 8
 _LK_CONF, _LK_PRIOR = 2.0, 0.95
 
 
+_PACK_BITS = 24
+_PACK_LIMIT = 1 << _PACK_BITS
+
+
 class Lookup:
     """Drafts by copy. Where the last `n` tokens occurred before, in the
     prompt or in the reply so far, a model rewriting a file, quoting or
@@ -121,28 +125,89 @@ class Lookup:
 
     def __init__(self, n: int = 3):
         self.n = max(1, n)
-        self.reset(())
+        self._pack = self.n <= 3
+        self.seq: list[int] = []
+        self.at: dict = {}
+        self.ptr = None
+        self.run = 0
+        self.proposed = self.kept = 0
+
+    def _key(self, seq: list[int], end: int):
+        n = self.n
+        if self._pack:
+            if n == 3:
+                return (seq[end - 3] << 48) | (seq[end - 2] << 24) | seq[end - 1]
+            if n == 2:
+                return (seq[end - 2] << 24) | seq[end - 1]
+            return seq[end - 1]
+        return tuple(seq[end - n:end])
 
     def reset(self, context) -> None:
-        """A new sequence: the prompt's tokens (all of them, cached or not)."""
+        """A new sequence: the prompt's tokens (all of them, cached or not).
+        Reuses the existing index incrementally when `context` extends the
+        previous sequence (multi-turn conversations)."""
         n = self.n
-        self.seq = [int(t) for t in context]
-        # the n tokens before a position -> that position, the latest one
-        self.at = {tuple(self.seq[p - n:p]): p
-                   for p in range(n, len(self.seq))}
+        old_len = len(self.seq)
+        if (isinstance(context, list) and old_len
+                and len(context) >= old_len
+                and context[:old_len] == self.seq):
+            tail = [int(t) for t in context[old_len:]]
+            tail_pack = (not tail or (
+                min(tail) >= 0 and max(tail) < _PACK_LIMIT))
+            self.seq.extend(tail)
+            if not self._pack or tail_pack:
+                start = max(n, old_len)
+            else:
+                self._pack = False
+                self.at = {}
+                start = n
+        else:
+            new_seq = [int(t) for t in context]
+            can_pack = (n <= 3 and (not new_seq or (
+                min(new_seq) >= 0 and max(new_seq) < _PACK_LIMIT)))
+            if (can_pack == self._pack and old_len
+                    and len(new_seq) >= old_len
+                    and new_seq[:old_len] == self.seq):
+                self.seq = new_seq
+                start = max(n, old_len)
+            else:
+                self._pack = can_pack
+                self.seq = new_seq
+                self.at = {}
+                start = n
+        at, seq = self.at, self.seq
+        if self._pack and n == 3:
+            for p in range(start, len(seq)):
+                at[(seq[p - 3] << 48) | (seq[p - 2] << 24) | seq[p - 1]] = p
+        elif self._pack and n == 2:
+            for p in range(start, len(seq)):
+                at[(seq[p - 2] << 24) | seq[p - 1]] = p
+        elif self._pack:
+            for p in range(start, len(seq)):
+                at[seq[p - 1]] = p
+        else:
+            for p in range(start, len(seq)):
+                at[tuple(seq[p - n:p])] = p
         self.ptr = None
         self.run = 0
         self.proposed = self.kept = 0
 
     def push(self, tok: int) -> None:
         """A committed token."""
+        tok = int(tok)
+        if self._pack and not (0 <= tok < _PACK_LIMIT):
+            self._pack = False
+            self.at = {tuple(self.seq[p - self.n:p]): p
+                       for p in range(self.n, len(self.seq))}
         seq, n, p = self.seq, self.n, len(self.seq)
         hit = self.ptr is not None and seq[self.ptr] == tok
         self.run = self.run + 1 if hit else 0
         if p >= n:
-            self.at[tuple(seq[p - n:p])] = p
+            self.at[self._key(seq, p)] = p
         seq.append(tok)
-        self.ptr = self.ptr + 1 if hit else self.at.get(tuple(seq[-n:]))
+        self.ptr = (self.ptr + 1 if hit
+                    else self.at.get(self._key(seq, len(seq)))
+                    if len(seq) >= n else None)
 
     def propose(self, depth: int) -> list[int]:
         """Up to `depth` tokens the copy goes on with."""
@@ -380,9 +445,16 @@ class PipelinedDecoder:
         self._ranked: set = set()          # layers whose pools ranked
         self._io = deque()                 # (start, end, layer) a read
         self._k_cur = 0
+        self._snap0 = True                 # False inside _decode (always keeps stream 0)
         # an adapter whose begin() routes with the block's own code lets the
         # switch reuse that routing instead of syncing on it a second time
         self._exact_routing = bool(getattr(adapter, "exact_routing", False))
+
+    def close(self) -> None:
+        """Shut down the decoder's read executor (idempotent)."""
+        ex, self.ex = self.ex, None
+        if ex is not None:
+            ex.shutdown(wait=True)
 
     # -- layer halves over the pools ---------------------------------------
     def _begin(self, s: Stream) -> None:
@@ -394,7 +466,7 @@ class PipelinedDecoder:
         l = s.l
         pool = self.pools.get(l)
         if pool is not None:
-            pool.router_x = None          # (left by an earlier call)
+            pool.router_x = pool.router_y = None   # (left by an earlier call)
         s.st = self.ad.begin(l, s.h, s.ids, s.ctx, self.cache, s.pos)
         s.lg = None if pool is None else pool.router_logits()
         mx.async_eval(s.st.inds, *([] if s.lg is None else [s.lg]))
@@ -446,12 +518,12 @@ class PipelinedDecoder:
         if direct:
             try:
                 reqs = pool.slot_requests(direct)
+                rd = _Read(self.ex.submit(self._read, l, self.reader.read_into,
+                                          reqs), direct, slots=True)
+                held.update(dict.fromkeys(direct, rd))
             except BaseException:
                 pool.forget(direct)        # slots given, nothing read
                 raise
-            rd = _Read(self.ex.submit(self._read, l, self.reader.read_into,
-                                      reqs), direct, slots=True)
-            held.update(dict.fromkeys(direct, rd))
         if len(direct) < len(new):
             rest = [e for e in new if e not in pool.id2slot]
             rd = _Read(self.ex.submit(self._read, l,
@@ -630,6 +702,8 @@ class PipelinedDecoder:
         the adapter's record for its rollback). A step that raises (a read
         failed) leaves the pools usable: see _abandon. The cache then holds
         part of the step and is the caller's to drop."""
+        if self.ex is None:
+            raise RuntimeError("PipelinedDecoder is closed")
         if self.one_forward:
             logits, rows, rec = self.ad.verify(toks, self.cache)
             outs = greedy(logits[0])
@@ -659,6 +733,8 @@ class PipelinedDecoder:
                         self.pools[l].forget(rd.ids)
 
     def _step(self, toks: list[int], offset: int):
+        if self.ex is None:
+            raise RuntimeError("PipelinedDecoder is closed")
         K, n = len(toks), self.n_layers
         self._reads, self._used, self._fin = {}, {}, {}
         self._ranked, self._io = set(), deque()
@@ -690,11 +766,11 @@ class PipelinedDecoder:
             if s.st is not None:
                 self._finish(s)
             if s.l == n:
-                s.l = n + 1                  # through the stack: its logits
-                s.out = self.ad.logits(s.h)  # run while the others finish
-                mx.async_eval(s.out)
+                s.l = n + 1                  # through the stack: its token
+                s.out = greedy(self.ad.logits(s.h)[0, -1])
+                mx.async_eval(s.out)         # run while the others finish
                 continue
-            if K > 1:
+            if s.i > 0 or self._snap0:
                 t0 = time.perf_counter()
                 snaps[s.l][s.i] = self._snap(self.cache[s.l])
                 self.t_snap += time.perf_counter() - t0
@@ -707,7 +783,7 @@ class PipelinedDecoder:
         for s in streams:                    # the layers the logits ran last
             self._settle(s)
         self._note_reads(K)
-        outs =[int(greedy(s.out[0, -1]).item()) for s in streams]
+        outs = [int(s.out.item()) for s in streams]
         dh = getattr(self.ad, "draft_hidden", None)
         return outs, [dh(s.h, s.pos) if dh else s.h for s in streams], snaps
 
@@ -727,9 +803,10 @@ class PipelinedDecoder:
         token, logits, hidden)."""
         t0 = time.perf_counter()
         logits, hidden = self.plain_fn(tok, self.cache)
-        mx.eval(logits)
+        nxt = greedy(logits[0, -1])
+        mx.eval(nxt, logits)
         self._plain_done(time.perf_counter() - t0)
-        return int(greedy(logits[0, -1]).item()), logits, hidden
+        return int(nxt.item()), logits, hidden
 
     def _plain_queue(self, tok):
         """A plain step on `tok` (an id, or the step before's token still
@@ -923,7 +1000,11 @@ class PipelinedDecoder:
             K = len(toks)
             self.k_hist[K] = self.k_hist.get(K, 0) + 1
             ts = time.perf_counter()
-            outs, hiddens, snaps = self.step(toks, offset)
+            self._snap0 = False
+            try:
+                outs, hiddens, snaps = self.step(toks, offset)
+            finally:
+                self._snap0 = True
             dt = time.perf_counter() - ts
             self._learn_time(K, dt)
             self.steps += 1

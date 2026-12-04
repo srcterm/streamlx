@@ -150,6 +150,99 @@ class Rollback(unittest.TestCase):
                     self.assertEqual(same, n)
                     self.assertEqual(rolled > 0, wrong > 0)
 
+    def test_stream0_snapshot_contract(self):
+        # Public step() + rollback(snaps, 0) restores every layer to before
+        # stream 0 (both multi-token and single-token) and reproduces
+        # reference next-token logits bit-for-bit.
+        m, pools = self.ck.streaming(8)
+        ad = adapter_for(m, None)
+        cache = self.caches(m, None)
+        ref_cache = self.caches(self.ck.ref, None)
+        mx.eval(m(mx.array([PROMPT]), cache=cache),
+                self.ck.ref(mx.array([PROMPT]), cache=ref_cache))
+        dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=3,
+                               adaptive=False, self_gate=False)
+        for step_toks in ([1, 2, 3], [9]):
+            _, _, snaps = dec.step(step_toks, len(PROMPT))
+            self.assertTrue(all(ls[0] is not None for ls in snaps))
+            dec.rollback(snaps, 0)
+            self.assertEqual(cache[0].offset, len(PROMPT))
+        got = m(mx.array([[7]]), cache=cache)
+        want = self.ck.ref(mx.array([[7]]), cache=ref_cache)
+        mx.eval(got, want)
+        self.assertTrue(bool(mx.array_equal(got, want)))
+
+        # Built-in generate() skips stream-0 snapshots internally (always
+        # keeps stream 0) while restoring _snap0=True afterwards.
+        seq, _ = toy.greedy(self.ck.ref, PROMPT, 12)
+        m2, pools2 = self.ck.streaming(8)
+        ad2 = adapter_for(m2, _Head(seq, _Clock()))
+        cache2 = self.caches(m2, None)
+        logits, rows = ad2.forward_taps(mx.array([PROMPT]), cache2)
+        mx.eval(logits, rows)
+        dec2 = PipelinedDecoder(ad2, pools2, ad2.views(cache2), k_max=3,
+                                adaptive=False, self_gate=False, lookup=0)
+        seen_snaps = []
+        orig_step = dec2.step
+
+        def spy_step(toks, off):
+            outs, hids, sn = orig_step(toks, off)
+            seen_snaps.append(sn)
+            return outs, hids, sn
+
+        dec2.step = spy_step
+        out = dec2.generate(seq[0], rows[:, -1:], len(PROMPT), 12)
+        self.assertEqual(out, seq[:12])
+        self.assertTrue(seen_snaps)
+        for sn in seen_snaps:
+            self.assertTrue(all(ls[0] is None and ls[1] is not None
+                                for ls in sn))
+        self.assertTrue(dec2._snap0)
+
+    def test_verify_skips_trimmable_snapshot_and_handles_wrap(self):
+        from mlx_lm.models.cache import BatchRotatingKVCache
+
+        m, _ = self.ck.held()
+        ad = adapter_for(m, None)
+        # Pure KVCache: stays trimmable -> verify takes no snapshot
+        kv = self.caches(m, None)
+        mx.eval(m(mx.array([PROMPT]), cache=kv))
+        _, _, rec = ad.verify([1, 2, 3], kv)
+        self.assertIsNone(rec.snap)
+        ad.rollback(kv, rec, 1)
+        self.assertEqual(kv[0].offset, len(PROMPT) + 1)
+
+        # RotatingKVCache about to wrap on this verify step -> must snapshot
+        rot = self.caches(m, len(PROMPT) + 2)
+        mx.eval(m(mx.array([PROMPT]), cache=rot))
+        self.assertTrue(rot[0].is_trimmable())
+        _, _, rec = ad.verify([1, 2, 3], rot)
+        self.assertIsNotNone(rec.snap)
+        ad.rollback(rot, rec, 1)
+        self.assertEqual(rot[0].offset, len(PROMPT) + 1)
+
+        # Padded BatchRotatingKVCache: max_size=8, left_padding=4, 6 occupied
+        # positions -> logical offset=2, physical _offset=6; 3-token verify
+        # crosses window 8 -> must snapshot so rollback does not crash
+        brot = [BatchRotatingKVCache(max_size=8, left_padding=[4])
+                for _ in m.layers]
+        mx.eval(m(mx.array([PROMPT[:6]]), cache=brot))
+        self.assertEqual(int(brot[0].offset.item()), 2)
+        self.assertEqual(brot[0]._offset, 6)
+        self.assertTrue(brot[0].is_trimmable())
+        _, _, rec = ad.verify([1, 2, 3], brot)
+        self.assertIsNotNone(rec.snap)
+        ad.rollback(brot, rec, 1)
+        self.assertEqual(brot[0]._offset, 7)
+        self.assertEqual(int(brot[0].offset.item()), 3)
+
+        # Unfamiliar cache class conservatively retains snapshot
+        class _CustomTrimmable:
+            def is_trimmable(self):
+                return True
+
+        self.assertFalse(ad._stays_trimmable([_CustomTrimmable()], 1))
+
 
 class OneForward(unittest.TestCase):
     """A model whose experts are all in memory checks a step's drafts in one
@@ -559,6 +652,75 @@ class CopiedDrafts(unittest.TestCase):
         for t in (1, 2, 3, 1, 2, 3, 1, 2):        # the reply repeats itself
             lk.push(t)
         self.assertEqual((lk.run, lk.propose(6)), (2, [3, 1, 2]))
+
+    def test_lookup_incremental_reset_and_unpack(self):
+        base = list(range(1, 20))
+        lk = pipeline.Lookup(3)
+        lk.reset(base)
+        for t in (50, 51, 52):
+            lk.push(t)
+        at_id = id(lk.at)
+        # Extending the exact previous sequence reuses self.at incrementally
+        ext = base + [50, 51, 52, 60, 2, 3, 4, 70]
+        lk.reset(ext)
+        self.assertEqual(id(lk.at), at_id)
+        fresh = pipeline.Lookup(3)
+        fresh.reset(ext)
+        self.assertEqual(lk.at, fresh.at)
+        for t in (2, 3, 4):
+            lk.push(t)
+            fresh.push(t)
+        self.assertEqual(lk.propose(4), fresh.propose(4))
+        self.assertEqual(lk.propose(4), [70, 2, 3, 4])
+
+        # Non-prefix reset rebuilds cleanly
+        lk.reset([9, 8, 7, 6])
+        self.assertNotEqual(id(lk.at), at_id)
+        self.assertEqual(len(lk.at), 1)
+
+        # Out-of-range token unpacks safely without breaking matches
+        lk.reset([1, 2, 3, 4, 5])
+        lk.push(1 << 25)
+        self.assertFalse(lk._pack)
+        for t in (1, 2, 3):
+            lk.push(t)
+        self.assertEqual(lk.propose(2), [4, 5])
+
+        # Decoder close() is idempotent; closed step() and failed submit()
+        # never leave claimed pool slots stuck as resident.
+        m, pools = self.ck.streaming(8)
+        ad = adapter_for(m, None)
+        cache = make_prompt_cache(m)
+        mx.eval(m(mx.array([PROMPT]), cache=cache))
+        for p in pools.values():
+            p.forget(list(p.id2slot))
+        dec = PipelinedDecoder(ad, pools, ad.views(cache), k_max=2,
+                               adaptive=False, self_gate=False)
+        with mock.patch.object(dec.ex, "submit",
+                               side_effect=RuntimeError("submit boom")):
+            with self.assertRaises(RuntimeError):
+                dec.step([1], len(PROMPT))
+        self.assertTrue(all(not p.id2slot for p in pools.values()))
+        dec.close()
+        dec.close()
+        self.assertIsNone(dec.ex)
+        off0 = cache[0].offset
+        with self.assertRaises(RuntimeError):
+            dec.step([1], off0)
+        self.assertEqual(cache[0].offset, off0)
+        self.assertTrue(all(not p.id2slot for p in pools.values()))
+
+        # All-held (one_forward) decoder also rejects step() after close()
+        # without advancing the cache.
+        mh, ph = self.ck.held()
+        ch = make_prompt_cache(mh)
+        dech = PipelinedDecoder(adapter_for(mh, None), ph, ch, k_max=2,
+                                adaptive=False, self_gate=False)
+        self.assertTrue(dech.one_forward)
+        dech.close()
+        with self.assertRaises(RuntimeError):
+            dech.step([1], 0)
+        self.assertEqual(ch[0].offset, 0)
 
     def _decode(self, context, head=_MuteHead, plain=False, held=False, **kw):
         """(decoder, the head's first row, context(seq)) on the toy streamed,

@@ -216,12 +216,36 @@ class StandardMoEAdapter:
             [mx.concatenate(got[i], axis=1) for i in want], axis=-1)
 
     # -- a step's tokens in one forward (PipelinedDecoder._mode) ------------
+    @staticmethod
+    def _stays_trimmable(cache, add: int) -> bool:
+        """Whether every cache entry is a known trimmable cache that will
+        still be trimmable after `add` tokens (unfamiliar cache types
+        conservatively retain a snapshot)."""
+        for c in cache:
+            cls = type(c).__name__
+            if cls == "CacheList":
+                if not StandardMoEAdapter._stays_trimmable(c.caches, add):
+                    return False
+            elif cls in ("KVCache", "QuantizedKVCache", "BatchKVCache"):
+                if not c.is_trimmable():
+                    return False
+            elif cls == "RotatingKVCache":
+                if not c.is_trimmable() or c.offset + add >= c.max_size:
+                    return False
+            elif cls == "BatchRotatingKVCache":
+                if not c.is_trimmable() or c._offset + add >= c.max_size:
+                    return False
+            else:
+                return False
+        return True
+
     def verify(self, toks, cache):
         """The step's tokens through the model in one forward: (logits
         [1, K, V], the head's rows, what rollback() needs)."""
         from .pipeline import snapshot_cache
 
-        snap = [snapshot_cache(c) for c in cache]
+        snap = (None if self._stays_trimmable(cache, len(toks))
+                else [snapshot_cache(c) for c in cache])
         logits, rows = self.forward_taps(mx.array([toks]), cache)
         return logits, rows, SimpleNamespace(snap=snap, toks=toks)
 
@@ -243,8 +267,9 @@ class StandardMoEAdapter:
         else:
             for c, s in zip(cache, rec.snap):
                 restore_cache(c, s)
-            self.model(mx.array([rec.toks[:keep]]), cache=cache)
-            mx.eval([c.state for c in cache])
+            if keep:
+                self.model(mx.array([rec.toks[:keep]]), cache=cache)
+                mx.eval([c.state for c in cache])
         rec.toks = rec.toks[:keep]
 
     # -- drafting ----------------------------------------------------------------
