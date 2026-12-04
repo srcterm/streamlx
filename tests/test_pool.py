@@ -472,6 +472,31 @@ class ReadIntoCoalesce(unittest.TestCase):
         finally:
             ck.close()
 
+    def test_fill_reads_under_the_keepalive(self):
+        """A fill keeps the GPU busy while it reads (keepalive_wait): a GPU
+        idle for seconds lets macOS unwire the model mid-load and compress
+        it. STREAMLX_KEEPALIVE=0 reads without it."""
+        import streamlx.pool as pool_mod
+        ck = toy.Checkpoint()
+        try:
+            for on in (True, False):
+                with self.subTest(keepalive=on):
+                    _, pools = ck.streaming(8)
+                    reader = next(iter(pools.values())).reader
+                    every = sum(p.n_experts * p.expert_bytes
+                                for p in pools.values())
+                    with mock.patch.object(pool_mod, "KEEPALIVE", on), \
+                            mock.patch.object(reader, "read_into",
+                                              wraps=reader.read_into) as spy:
+                        resize_pools(pools, every)
+                    self.assertTrue(spy.call_args_list)
+                    want = pool_mod.keepalive_wait if on else None
+                    self.assertTrue(all(c.kwargs.get("wait") is want
+                                        for c in spy.call_args_list))
+                    self.assertEqual(toy.wrong_slots(ck.ref, pools), [])
+        finally:
+            ck.close()
+
     def test_contiguous_runs_merge_destination_views(self):
         ck = toy.Checkpoint()
         try:
