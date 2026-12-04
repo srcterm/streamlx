@@ -314,6 +314,295 @@ class _Read:
         self.fut, self.ids, self.rows, self.slots = fut, ids, None, slots
 
 
+class SelfGate:
+    """Online A/B gate: drafting ON against plain decoding OFF.
+
+    The pipeline pays only when fetch is a fraction of the step and the
+    drafter is byte-cheap and confident; elsewhere drafting costs bytes and
+    head compute for nothing. The gate measures seconds per committed token
+    with drafting ON (pipelined steps + gated plain steps, with the draft and
+    the rollback) and OFF (plain_fn, with the feed that keeps the head's cache
+    exact): each arm as it runs, up to where its next step can begin. It keeps
+    the faster arm for a hold period (doubled on a repeated verdict, up to
+    hold_max) and re-probes the other arm afterwards. Needs plain_fn; a
+    decoder without one always drafts. It starts on the plain arm and ends a
+    probe early once its arm is clearly the slower: a losing drafter costs
+    seconds per token on a slow model, a winning one gives up little (with
+    every expert held, a drafting probe runs to its end: `held`). Steps that
+    pay for learning rather than reflect an arm's rate are not charged: a
+    sequence's cold steps, the first after a switch and the K controller's
+    exploring. With no head (drafts by copy alone) there is nothing to gate.
+    """
+
+    def __init__(self, enabled: bool = True, *, probe: int = 24,
+                 min_samples: int = 8, early: float = 0.15,
+                 hold: int = 192, hold_max: int = 3072,
+                 margin: float = 0.02):
+        self.enabled = enabled
+        self.probe = probe              # steps (on) / tokens (off) per probe
+        self.min_samples = min_samples  # samples before a probe may end early,
+        self.early = early              # when this much slower than the other
+        self.hold = hold                # tokens between re-probes (doubles on
+        self.hold_max = hold_max        # a repeated verdict, up to this)
+        self.margin = margin            # ON must beat OFF by this to hold
+        self.hold_cur = hold            # the hold now
+        self.drafting = True            # current arm
+        self.phase = "on"               # on | off (probing or holding)
+        self.n = 0                      # samples in the current phase
+        self.t = 0.0                    # seconds in the current phase
+        self.tok = 0                    # tokens in the current phase
+        self.hold_left = 0              # tokens left in the hold
+        # sec/token per arm, and the verdicts: (spt_on, spt_off, chosen)
+        self.spt: dict[str, float | None] = {"on": None, "off": None}
+        self.decisions: list = []
+        self.settle = False             # skip the first step after a switch
+        self.explore = False            # the step in flight is K exploration
+        self.draft_s = 0.0              # draft seconds of the step in flight
+        self.warm = 0                   # steps since the sequence began
+        # every expert held (decode): a drafted step that loses costs at most
+        # about a plain step and a half, not seconds of reads, so a drafting
+        # probe runs to its end: cut after min_samples steps, one that began
+        # on less predictable text (a docstring before the code) misjudged
+        # the arm, the more so as plain steps that run ahead are cheaper
+        self.held = False
+        if self.enabled:
+            self.begin("off")
+
+    def other(self) -> str:
+        return "off" if self.phase == "on" else "on"
+
+    def begin(self, phase: str, hold: int = 0) -> None:
+        self.phase = phase
+        self.drafting = phase == "on"
+        self.n = 0
+        self.t = 0.0
+        self.tok = 0
+        self.hold_left = hold
+        self.settle = True
+
+    def start_sequence(self) -> None:
+        self.warm = 0
+
+    def reset(self) -> None:
+        """Drop timings measured on another step kind (one-forward vs streams)."""
+        self.spt = {"on": None, "off": None}
+        self.hold_cur = self.hold
+        if self.enabled:
+            self.begin("off")
+
+    def skip_copy(self) -> None:
+        """A step by copy is neither arm's rate; nor is the next step's, whose
+        draft or feed takes the copy's tokens to the head."""
+        self.draft_s = 0.0
+        self.settle = True
+
+    def account(self, dt: float, tokens: int) -> None:
+        """Charge `dt` seconds, plus the step's draft (or feed) time, for
+        `tokens` committed tokens to the current gate phase."""
+        if not self.enabled:
+            return
+        dt += self.draft_s
+        self.draft_s = 0.0
+        explore, self.explore = self.explore, False
+        self.warm += 1
+        if self.warm <= 2:
+            return                        # a sequence's cold steps
+        if self.hold_left > 0:
+            self.hold_left -= tokens
+            if self.hold_left <= 0:
+                self.begin(self.other())  # hold over: probe the OTHER arm
+            return
+        if self.settle:
+            # an arm's first step pays the switch (the drafter catching up
+            # on the context it skipped, the pool turning over), not its rate
+            self.settle = False
+            return
+        if explore:
+            # the K controller trying a K to learn its cost (a fresh time
+            # model tries every K, deep ones included): not the arm's rate
+            return
+        self.t += dt
+        self.tok += tokens
+        self.n += 1
+        spt = self.t / max(self.tok, 1)
+        other = self.spt[self.other()]
+        early = (other is not None and self.n >= self.min_samples
+                 and spt > other * (1.0 + self.early)
+                 and not (self.held and self.phase == "on"))
+        if self.n >= self.probe or early:
+            self.spt[self.phase] = spt
+            on, off = self.spt["on"], self.spt["off"]
+            if on is None or off is None:
+                self.begin(self.other())  # measure the other arm
+                return
+            chosen = "on" if on < off * (1.0 - self.margin) else "off"
+            # a repeated verdict doubles the hold (capped): a model whose
+            # head never pays stops paying for probes of the slow arm
+            if self.decisions and self.decisions[-1][2] == chosen:
+                self.hold_cur = min(self.hold_cur * 2, self.hold_max)
+            else:
+                self.hold_cur = self.hold
+            self.decisions.append((round(on, 4), round(off, 4), chosen))
+            self.begin(chosen, hold=self.hold_cur)
+
+    def stats(self) -> dict | None:
+        if not self.enabled:
+            return None
+        return {
+            "arm": self.phase,
+            "drafting": self.drafting,
+            "hold_left": self.hold_left,
+            "hold": self.hold_cur,
+            "spt": {k: (None if v is None else round(v, 4))
+                    for k, v in self.spt.items()},
+            "decisions": list(self.decisions[-6:]),
+        }
+
+
+class AdaptiveK:
+    """Online K controller: picks K per step to maximize expected tokens per
+    second from two online estimates, the wall time of a step at each K (EMA)
+    and the acceptance rate of a draft given its confidence (EMA per
+    confidence bucket, prior = the confidence itself). Content that drafts
+    badly (reasoning text) sinks to K=2; code climbs to k_max. enabled=False
+    runs every draft the head gives (tests).
+
+    The time model excludes each sequence's first two steps (the post-prefill
+    step is cold: pool churn, graph warmup) and explores: a K with fewer than
+    3 clean samples, or unsampled for explore_every steps, gets one step."""
+
+    def __init__(self, enabled: bool = True, *, ema: float = 0.15,
+                 explore_every: int = 40):
+        self.enabled = enabled
+        self.ema = ema
+        self.explore_every = explore_every
+        self.t_step: dict[int, float] = {}       # K -> EMA seconds per step
+        self.t_n: dict[int, int] = {}            # K -> clean samples
+        self.t_last: dict[int, int] = {}         # K -> clock of last sample
+        self.t_clock = 0
+        self.warm = 0
+        # conf bucket -> EMA accept: the head's ten, then copied drafts'
+        # (their prior until measured)
+        self.calib: list[float | None] = [None] * 10 + [_LK_PRIOR]
+        self.calib_n = [0] * 11
+
+    @staticmethod
+    def _bucket(c: float) -> int:
+        if c >= _LK_CONF:                 # a copied draft
+            return 10
+        return min(9, max(0, int(c * 10)))
+
+    def start_sequence(self) -> None:
+        self.warm = 0
+
+    def reset_times(self) -> None:
+        """Drop step-time estimates when switching step modes."""
+        self.t_step, self.t_n, self.t_last = {}, {}, {}
+
+    def cal(self, c: float) -> float:
+        v = self.calib[self._bucket(c)]
+        return c if v is None else v
+
+    def learn_accept(self, confs, a: int) -> None:
+        """Draft j (0-based) was accepted iff j < a - 1; draft j+1 was only
+        tried if draft j was accepted. Per-bucket running mean for the
+        first observations (fast start), EMA after."""
+        for j, c in enumerate(confs):
+            if j > a - 1:
+                break
+            ok = 1.0 if j < a - 1 else 0.0
+            b = self._bucket(c)
+            n = self.calib_n[b] = self.calib_n[b] + 1
+            v = self.calib[b]
+            if v is None:
+                self.calib[b] = ok
+            elif n <= 20:
+                self.calib[b] = v + (ok - v) / n
+            else:
+                self.calib[b] = v + self.ema * (ok - v)
+
+    def learn_time(self, K: int, dt: float) -> None:
+        self.t_clock += 1
+        self.warm += 1
+        if self.warm <= 2:
+            return                        # cold steps are not the model
+        n = self.t_n[K] = self.t_n.get(K, 0) + 1
+        self.t_last[K] = self.t_clock
+        v = self.t_step.get(K)
+        if v is None:
+            self.t_step[K] = dt
+        elif n <= 5:
+            self.t_step[K] = v + (dt - v) / n    # count-mean: fast start
+        else:
+            self.t_step[K] = v + self.ema * (dt - v)
+
+    def choose_k(self, confs) -> tuple[int, bool]:
+        """(K, explored): K in [2, 1 + len(confs)] maximizing
+        E[tokens]/t_step[K], explored when it is a K tried to learn its cost.
+        At least 2 whenever a draft exists: a K=1 step inside a pipelined
+        sequence is worse than a low-confidence K=2 step (the pool churns
+        faster under K>1, so the lone plain step pays more fetch than the
+        steady-state plain rate would credit it with)."""
+        kmax = 1 + len(confs)
+        if kmax <= 1:
+            return 1, False
+        k_floor = 2
+        best_k, best_rate = k_floor, None
+        exp_tok = prod = 1.0
+        ref = self.t_step.get(k_floor)
+        for K in range(1, kmax + 1):
+            if K > 1:
+                prod *= self.cal(confs[K - 2])
+                exp_tok += prod
+            if K < k_floor:
+                continue
+            t = self.t_step.get(K)
+            if t is None:
+                # unmeasured: optimistic so it gets tried once
+                base = ref if ref is not None else 0.25
+                t = base * (1.0 + 0.4 * (K - k_floor))
+            rate = exp_tok / t
+            if best_rate is None or rate > best_rate * 1.01:
+                best_k, best_rate = K, rate
+        best_k = max(k_floor, min(best_k, kmax))
+        # exploration: a candidate the time model has not measured cleanly
+        # (< 3 samples) or not seen for explore_every steps gets one step
+        for K in range(k_floor, kmax + 1):
+            if K == best_k:
+                continue
+            if (self.t_n.get(K, 0) < 3
+                    or self.t_clock - self.t_last.get(K, 0) > self.explore_every):
+                return K, True
+        return best_k, False
+
+    def copy_width(self, limit: int, run: int) -> int:
+        """Drafts for a step by copy: as many as the copy has predicted
+        tokens so far (run, at most limit; one that ends as it starts then
+        costs half a full step: a served reply lost 15 drafts to one), and
+        as are each more likely kept than not at the copies' measured
+        acceptance, at least one (which keeps measuring it)."""
+        n = min(limit, run)
+        if n <= 0:
+            return 0
+        p = self.cal(_LK_CONF)
+        if self.enabled and p < 1.0:
+            n = max(1, min(n, int(math.log(0.5) / math.log(max(p, 0.01)))))
+        return n
+
+    def stats(self) -> dict:
+        return {
+            "t_step": {k: round(v, 3) for k, v in sorted(self.t_step.items())},
+            "t_n": dict(sorted(self.t_n.items())),
+            "calib": [None if v is None else round(v, 2) for v in self.calib],
+        }
+
+
+def _gate_prop(attr: str, coerce=None):
+    return property(
+        lambda self: getattr(self.gate, attr),
+        lambda self, v: setattr(self.gate, attr, coerce(v) if coerce else v))
+
+
 class PipelinedDecoder:
     def __init__(self, adapter, pools: dict, cache: list, k_max: int = 3,
                  adaptive: bool = True, plain_fn=None, self_gate: bool = True,
@@ -333,45 +622,13 @@ class PipelinedDecoder:
         # being computed (a step queued ahead: _plain_queue). A step with no
         # drafts to launch runs through it instead of a lone K=1 pipeline
         # step (which would compute nothing while its experts are read). The
-        # hidden must be what the adapter's draft() consumes.
+        # hidden must be what the adapter's draft() consumes. The self-gate
+        # (SelfGate) needs it; K per step is AdaptiveK's.
         self.plain_fn = plain_fn
-        # Self-gate: the pipeline pays only when fetch is a fraction of the
-        # step and the drafter is byte-cheap and confident; elsewhere
-        # drafting costs bytes and head compute for nothing. The gate
-        # measures seconds per committed token with drafting ON (pipelined
-        # steps + gated plain steps, with the draft and the rollback) and
-        # OFF (plain_fn, with the feed that keeps the head's cache exact):
-        # each arm as it runs, up to where its next step can begin. It
-        # keeps the faster arm for a hold period, and re-probes the
-        # other arm afterwards. Needs plain_fn; a decoder without one
-        # always drafts. It starts on the plain arm and ends a probe early
-        # once its arm is clearly the slower: a losing drafter costs seconds
-        # per token on a slow model, a winning one gives up little. Steps
-        # that pay for learning rather than reflect an arm's rate are not
-        # charged: the first after a switch and the K controller's exploring.
-        # With no head (drafts by copy alone) there is nothing to gate.
-        self.self_gate = (bool(self_gate) and plain_fn is not None
-                          and k_max > 1)
-        self.gate_probe = 24          # steps (on) / tokens (off) per probe
-        self.gate_min = 8             # samples before a probe may end early,
-        self.gate_early = 0.15        # when this much slower than the other
-        self.gate_hold = 192          # tokens between re-probes (doubles on
-        self.gate_hold_max = 3072     # a repeated verdict, up to this)
-        self._g_hold_cur = 192
-        self.gate_margin = 0.02       # ON must beat OFF by this to hold
-        self.drafting = True          # current arm
-        self._g_phase = "on"          # on | off (probing or holding)
-        self._g_n = 0                 # samples in the current phase
-        self._g_t = 0.0               # seconds in the current phase
-        self._g_tok = 0               # tokens in the current phase
-        self._g_hold_left = 0         # tokens left in the hold
-        self._g_spt = {"on": None, "off": None}   # sec/token per arm
-        self._g_decisions: list = []  # (spt_on, spt_off, chosen)
-        self._g_settle = False        # skip the first step after a switch
-        self._g_explore = False       # the step in flight is K exploration
-        self._g_draft = 0.0           # draft seconds of the step in flight
-        if self.self_gate:
-            self._g_begin("off")
+        self.k_max = max(1, k_max)
+        self.gate = SelfGate(bool(self_gate) and plain_fn is not None
+                             and self.k_max > 1)
+        self.k_ctrl = AdaptiveK(adaptive)
         self.plain_steps = 0
         # a host whose caches mutate live state in place in a way the
         # generic snapshot does not know (pooling rings, a window inside
@@ -379,7 +636,6 @@ class PipelinedDecoder:
         self._snap = getattr(adapter, "snapshot_cache", None) or snapshot_cache
         self._restore = getattr(adapter, "restore_cache", None) or restore_cache
         self.reader = next(iter(pools.values())).reader
-        self.k_max = max(1, k_max)
         self._mode()
         self.ex = ThreadPoolExecutor(max_workers=max(self.k_max, self.k_copy),
                                      thread_name_prefix="streamlx-pipe-io")
@@ -391,36 +647,7 @@ class PipelinedDecoder:
         self.accepted_hist: dict[int, int] = {}   # a -> count
         self.k_hist: dict[int, int] = {}          # K used -> count
         self.draft_tried = self.draft_ok = 0
-        # -- adaptive K controller ------------------------------------------
-        # Picks K per step to maximize expected tokens per second from two
-        # online estimates: the wall time of a step at each K (EMA) and the
-        # acceptance rate of a draft given its confidence (EMA per
-        # confidence bucket, prior = the confidence itself). Content that
-        # drafts badly (reasoning text) sinks to K=2; code climbs to k_max.
-        # adaptive=False runs every draft the head gives (tests).
-        self.adaptive = adaptive
-        self._t_step: dict[int, float] = {}       # K -> EMA seconds per step
-        # conf bucket -> EMA accept: the head's ten, then copied drafts'
-        # (their prior until measured)
-        self._calib = [None] * 10 + [_LK_PRIOR]
-        self._calib_n = [0] * 11
-        self._ema = 0.15
-        # The time model excludes each sequence's first two steps (the
-        # post-prefill step is cold: pool churn, graph warmup) and explores:
-        # a K with fewer than 3 clean samples, or unsampled for
-        # _explore_every steps, gets one step.
-        self._explore_every = 40
-        self._t_n: dict[int, int] = {}            # K -> clean samples
-        self._t_last: dict[int, int] = {}         # K -> clock of last sample
-        self._t_clock = 0
-        self._warm = self._warm_gate = 0          # steps since sequence start
         self._stale_drafter = False               # gated off with no feed
-        # every expert held (decode): a drafted step that loses costs at most
-        # about a plain step and a half, not seconds of reads, so a drafting
-        # probe runs to its end: cut after gate_min steps, one that began on
-        # less predictable text (a docstring before the code) misjudged the
-        # arm, the more so as plain steps that run ahead are cheaper
-        self._held = False
         self._built = 0.0             # host seconds building the last queued
         # A stream's misses are read straight into pool slots and computed
         # from the pool like its resident experts. A slot is given up during
@@ -437,7 +664,7 @@ class PipelinedDecoder:
         # eval has run it, its pool takes the order, and the experts read as
         # arrays, that the tokens would have left there one after another
         # (_settle). An expert is read once a step however many streams
-        # route to it.
+        # route to it. Per-step read and settlement state:
         self._reads: dict = {}             # layer -> {expert: _Read} this step
         self._used: dict = {}              # layer -> [stream's experts, ...]
         self._last: dict = {}              # layer -> the last step's experts
@@ -449,6 +676,30 @@ class PipelinedDecoder:
         # an adapter whose begin() routes with the block's own code lets the
         # switch reuse that routing instead of syncing on it a second time
         self._exact_routing = bool(getattr(adapter, "exact_routing", False))
+
+    self_gate = _gate_prop("enabled", bool)
+    drafting = _gate_prop("drafting", bool)
+    gate_probe = _gate_prop("probe")
+    gate_min = _gate_prop("min_samples")
+    gate_early = _gate_prop("early")
+    gate_hold = _gate_prop("hold")
+    gate_hold_max = _gate_prop("hold_max")
+    gate_margin = _gate_prop("margin")
+    # Legacy private gate hooks used by external benchmarks (F136/F141/F161/F172)
+    _g_spt = _gate_prop("spt")
+    _g_decisions = _gate_prop("decisions")
+    _g_hold_cur = _gate_prop("hold_cur")
+
+    def _g_begin(self, phase: str, hold: int = 0) -> None:
+        self.gate.begin(phase, hold)
+
+    @property
+    def adaptive(self) -> bool:
+        return self.k_ctrl.enabled
+
+    @adaptive.setter
+    def adaptive(self, value: bool) -> None:
+        self.k_ctrl.enabled = bool(value)
 
     def close(self) -> None:
         """Shut down the decoder's read executor (idempotent)."""
@@ -689,11 +940,8 @@ class PipelinedDecoder:
         elif self._streams:
             self.k_copy = min(self.k_copy, self._streams)
         if was is not None and was != self.one_forward:
-            self._t_step, self._t_n, self._t_last = {}, {}, {}
-            self._g_spt = {"on": None, "off": None}
-            self._g_hold_cur = self.gate_hold
-            if self.self_gate:
-                self._g_begin("off")
+            self.k_ctrl.reset_times()
+            self.gate.reset()
 
     def step(self, toks: list[int], offset: int):
         """Returns (outputs, hiddens, snaps): outputs[i] = the greedy token
@@ -827,71 +1075,9 @@ class PipelinedDecoder:
         self.plain_steps += 1
         self.k_hist[1] = self.k_hist.get(1, 0) + 1
         if charge:
-            self._gate_account(dt, 1)
+            self.gate.account(dt, 1)
         else:
-            self._g_draft = 0.0
-
-    def _gate_account(self, dt: float, tokens: int) -> None:
-        """Charge `dt` seconds, plus the step's draft (or feed) time, for
-        `tokens` committed tokens to the current gate phase."""
-        if not self.self_gate:
-            return
-        dt += self._g_draft
-        self._g_draft = 0.0
-        explore, self._g_explore = self._g_explore, False
-        self._warm_gate += 1
-        if self._warm_gate <= 2:
-            return                        # a sequence's cold steps
-        if self._g_hold_left > 0:
-            self._g_hold_left -= tokens
-            if self._g_hold_left <= 0:
-                # hold over: probe the OTHER arm
-                self._g_begin(self._other())
-            return
-        if self._g_settle:
-            # an arm's first step pays the switch (the drafter catching up
-            # on the context it skipped, the pool turning over), not its rate
-            self._g_settle = False
-            return
-        if explore:
-            # the K controller trying a K to learn its cost (a fresh time
-            # model tries every K, deep ones included): not the arm's rate
-            return
-        self._g_t += dt
-        self._g_tok += tokens
-        self._g_n += 1
-        spt = self._g_t / max(self._g_tok, 1)
-        other = self._g_spt[self._other()]
-        early = (other is not None and self._g_n >= self.gate_min
-                 and spt > other * (1.0 + self.gate_early)
-                 and not (self._held and self._g_phase == "on"))
-        if self._g_n >= self.gate_probe or early:
-            self._g_spt[self._g_phase] = spt
-            on, off = self._g_spt["on"], self._g_spt["off"]
-            if on is None or off is None:
-                self._g_begin(self._other())        # measure the other arm
-                return
-            chosen = "on" if on < off * (1.0 - self.gate_margin) else "off"
-            # a repeated verdict doubles the hold (capped): a model whose
-            # head never pays stops paying for probes of the slow arm
-            if self._g_decisions and self._g_decisions[-1][2] == chosen:
-                self._g_hold_cur = min(self._g_hold_cur * 2, self.gate_hold_max)
-            else:
-                self._g_hold_cur = self.gate_hold
-            self._g_decisions.append((round(on, 4), round(off, 4), chosen))
-            self._g_begin(chosen, hold=self._g_hold_cur)
-
-    def _other(self) -> str:
-        return "off" if self._g_phase == "on" else "on"
-
-    def _g_begin(self, phase: str, hold: int = 0) -> None:
-        self._g_phase = phase
-        self.drafting = phase == "on"
-        self._g_n = 0
-        self._g_t = 0.0
-        self._g_tok = 0
-        self._g_hold_left = hold
-        self._g_settle = True
+            self.gate.draft_s = 0.0
 
     # -- the decode loop -----------------------------------------------------
     def generate(self, first_tok: int, first_hidden, offset: int,
@@ -920,7 +1106,8 @@ class PipelinedDecoder:
         else just before it. The sequence's state is set at the call, not at
         the first id read: a request that ends on its first token keeps no
         counts of the one before."""
-        self._warm = self._warm_gate = 0           # a sequence's cold steps
+        self.k_ctrl.start_sequence()
+        self.gate.start_sequence()
         self._mode()
         if self.lookup is not None:
             self.lookup.reset(context if context is not None else ())
@@ -947,7 +1134,7 @@ class PipelinedDecoder:
         # of the step, would count the step twice.
         ahead = (self.plain_fn is not None and all_held(self.pools)
                  and getattr(self.ad, "plain_lazy", True))
-        self._held = ahead
+        self.gate.held = ahead
         pend = None                    # (argmax, hidden) queued on `cur`
         while n < n_tokens:
             drafts, conf = [], []
@@ -1006,10 +1193,10 @@ class PipelinedDecoder:
             finally:
                 self._snap0 = True
             dt = time.perf_counter() - ts
-            self._learn_time(K, dt)
+            self.k_ctrl.learn_time(K, dt)
             self.steps += 1
             a = self._accepted(drafts, outs)
-            self._learn_accept(conf, a)
+            self.k_ctrl.learn_accept(conf, a)
             self.draft_tried += K - 1
             self.draft_ok += a - 1
             self.accepted_hist[a] = self.accepted_hist.get(a, 0) + 1
@@ -1022,12 +1209,10 @@ class PipelinedDecoder:
             tr = time.perf_counter()
             self.rollback(snaps, a)
             if copy:
-                # neither arm's rate; nor is the next step's, whose draft
-                # or feed takes the copy's tokens to the head
-                self._g_draft, self._g_settle = 0.0, True
+                self.gate.skip_copy()
             else:
                 # the step's cost up to where the next one can begin
-                self._gate_account(dt + time.perf_counter() - tr, a)
+                self.gate.account(dt + time.perf_counter() - tr, a)
             for i in range(a):
                 pairs.append((hiddens[i], outs[i]))
                 n += 1
@@ -1056,90 +1241,6 @@ class PipelinedDecoder:
             a += 1
         return a
 
-    # -- adaptive K -----------------------------------------------------------
-    @staticmethod
-    def _bucket(c: float) -> int:
-        if c >= _LK_CONF:                 # a copied draft
-            return 10
-        return min(9, max(0, int(c * 10)))
-
-    def _cal(self, c: float) -> float:
-        v = self._calib[self._bucket(c)]
-        return c if v is None else v
-
-    def _learn_accept(self, confs, a: int) -> None:
-        """Draft j (0-based) was accepted iff j < a - 1; draft j+1 was only
-        tried if draft j was accepted. Per-bucket running mean for the
-        first observations (fast start), EMA after."""
-        for j, c in enumerate(confs):
-            if j > a - 1:
-                break
-            ok = 1.0 if j < a - 1 else 0.0
-            b = self._bucket(c)
-            n = self._calib_n[b] = self._calib_n[b] + 1
-            v = self._calib[b]
-            if v is None:
-                self._calib[b] = ok
-            elif n <= 20:
-                self._calib[b] = v + (ok - v) / n
-            else:
-                self._calib[b] = v + self._ema * (ok - v)
-
-    def _learn_time(self, K: int, dt: float) -> None:
-        self._t_clock += 1
-        self._warm += 1
-        if self._warm <= 2:
-            return                                # cold steps are not the model
-        n = self._t_n[K] = self._t_n.get(K, 0) + 1
-        self._t_last[K] = self._t_clock
-        v = self._t_step.get(K)
-        if v is None:
-            self._t_step[K] = dt
-        elif n <= 5:
-            self._t_step[K] = v + (dt - v) / n    # count-mean: fast start
-        else:
-            self._t_step[K] = v + self._ema * (dt - v)
-
-    def _choose_k(self, confs) -> int:
-        """K in [2, 1 + len(confs)] maximizing E[tokens]/t_step[K]. At
-        least 2 whenever a draft exists: a K=1 step inside a pipelined
-        sequence is worse than a low-confidence K=2 step (the pool churns
-        faster under K>1, so the lone plain step pays more fetch than the
-        steady-state plain rate would credit it with)."""
-        kmax = 1 + len(confs)
-        if kmax <= 1:
-            return 1
-        k_floor = 2
-        best_k, best_rate = k_floor, None
-        exp_tok = 1.0
-        prod = 1.0
-        ref = self._t_step.get(k_floor)
-        for K in range(1, kmax + 1):
-            if K > 1:
-                prod *= self._cal(confs[K - 2])
-                exp_tok += prod
-            if K < k_floor:
-                continue
-            t = self._t_step.get(K)
-            if t is None:
-                # unmeasured: optimistic so it gets tried once
-                base = ref if ref is not None else 0.25
-                t = base * (1.0 + 0.4 * (K - k_floor))
-            rate = exp_tok / t
-            if best_rate is None or rate > best_rate * 1.01:
-                best_k, best_rate = K, rate
-        best_k = max(k_floor, min(best_k, kmax))
-        # exploration: a candidate the time model has not measured cleanly
-        # (< 3 samples) or not seen for _explore_every steps gets one step
-        for K in range(k_floor, kmax + 1):
-            if K == best_k:
-                continue
-            if (self._t_n.get(K, 0) < 3
-                    or self._t_clock - self._t_last.get(K, 0) > self._explore_every):
-                self._g_explore = True
-                return K
-        return best_k
-
     def _draft_for(self, tok_pairs, depth):
         """Drafts for the next step: the head's, cut to the K the adaptive
         controller picks from calibrated confidence and measured step times.
@@ -1155,9 +1256,11 @@ class PipelinedDecoder:
         drafts, conf = (list(v) for v in self.ad.draft(tok_pairs, depth))
         dt = time.perf_counter() - t0
         self.t_draft += dt
-        self._g_draft = dt                  # charged with this step's time
-        if self.adaptive:
-            K = self._choose_k(conf)
+        self.gate.draft_s = dt              # charged with this step's time
+        if self.k_ctrl.enabled:
+            K, explored = self.k_ctrl.choose_k(conf)
+            if explored:
+                self.gate.explore = True
             return drafts[:K - 1], conf[:K - 1]
         return drafts, conf
 
@@ -1170,13 +1273,8 @@ class PipelinedDecoder:
 
     def _copied(self):
         """(drafts, confs) of a step by copy: as many drafts as the copy
-        has predicted tokens so far (one that ends as it starts then costs
-        half a full step: a served reply lost 15 drafts to one), and as are
-        each more likely kept than not at the copies' measured acceptance,
-        at least one (which keeps measuring it)."""
-        n, p = min(self.k_copy - 1, self.lookup.run), self._cal(_LK_CONF)
-        if self.adaptive and p < 1.0:
-            n = max(1, min(n, int(math.log(0.5) / math.log(max(p, 0.01)))))
+        has predicted tokens so far, bounded by measured copy acceptance."""
+        n = self.k_ctrl.copy_width(self.k_copy - 1, self.lookup.run)
         drafts = self.lookup.propose(n)
         return drafts, [_LK_CONF] * len(drafts)
 
@@ -1193,7 +1291,7 @@ class PipelinedDecoder:
         feed(pairs)
         dt = time.perf_counter() - t0
         self.t_draft += dt
-        self._g_draft = dt                  # this arm's cost as it runs
+        self.gate.draft_s = dt              # this arm's cost as it runs
 
     def stats(self) -> dict:
         return {
@@ -1202,9 +1300,7 @@ class PipelinedDecoder:
             "accepted_hist": dict(sorted(self.accepted_hist.items())),
             "draft_accept": (self.draft_ok / self.draft_tried
                              if self.draft_tried else None),
-            "t_step": {k: round(v, 3) for k, v in sorted(self._t_step.items())},
-            "t_n": dict(sorted(self._t_n.items())),
-            "calib": [None if v is None else round(v, 2) for v in self._calib],
+            **self.k_ctrl.stats(),
             "t_sync": round(self.t_sync, 1),
             "t_io": round(self.t_io, 1),
             "t_adopt": round(self.t_adopt, 1),
@@ -1212,11 +1308,5 @@ class PipelinedDecoder:
             "t_snap": round(self.t_snap, 2),
             "t_rollback": round(self.t_rollback, 2),
             "plain_steps": self.plain_steps,
-            "gate": None if not self.self_gate else {
-                "arm": self._g_phase, "drafting": self.drafting,
-                "hold_left": self._g_hold_left, "hold": self._g_hold_cur,
-                "spt": {k: (None if v is None else round(v, 4))
-                        for k, v in self._g_spt.items()},
-                "decisions": list(self._g_decisions[-6:]),
-            },
+            "gate": self.gate.stats(),
         }

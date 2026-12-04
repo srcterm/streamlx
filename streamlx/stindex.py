@@ -7,6 +7,8 @@ stacked tensor is one contiguous byte range: base + e * stride.
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
 import re
 import struct
@@ -46,6 +48,28 @@ _RE_SWITCH = re.compile(
 def default_group_size(mode: str) -> int:
     """mlx.nn's group size for a quantization mode that doesn't state one."""
     return {"mxfp4": 32, "mxfp8": 32, "nvfp4": 16}.get(mode, 64)
+
+
+@functools.lru_cache(maxsize=16)
+def _load_json(path: str, dev: int, ino: int, ctime_ns: int,
+               mtime_ns: int, size: int) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def _read_json(path: Path) -> dict:
+    st = path.stat()
+    return _load_json(str(path.resolve()), st.st_dev, st.st_ino,
+                      st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+
+
+def read_config(model_dir: str | Path) -> dict:
+    """Read a checkpoint's config.json (cached; returns a fresh deep copy)."""
+    return copy.deepcopy(_read_json(Path(model_dir) / "config.json"))
+
+
+def read_weight_map(model_dir: str | Path) -> dict[str, str]:
+    """Read a checkpoint's model.safetensors.index.json weight_map (cached copy)."""
+    return dict(_read_json(Path(model_dir) / "model.safetensors.index.json")["weight_map"])
 
 
 @dataclass(frozen=True)
@@ -122,12 +146,13 @@ class SafetensorsIndex:
         # normalized so mlx-vlm's "language_model." prefix matches either way.
         # An oQ DeepSeek-V4.1 export keeps its table under its own key.
         quant = {}
-        cfg = Path(self.model_dir) / "config.json"
-        if cfg.exists():
-            raw = json.loads(cfg.read_text())
+        try:
+            raw = read_config(self.model_dir)
             quant = (raw.get("quantization")
                      or (raw.get("omlx_deepseek_v41") or {}).get("quantized_modules")
                      or {})
+        except OSError:
+            pass
         self._quant_default = {k: v for k, v in quant.items()
                                if not isinstance(v, dict)}
         self._quant_by_path = {self._norm(k): v for k, v in quant.items()

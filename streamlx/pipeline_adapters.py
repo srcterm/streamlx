@@ -28,11 +28,62 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import mlx.core as mx
+from mlx import nn
+
+from .stindex import read_config, read_weight_map
 
 _ATTN = ("self_attn", "attention", "attn")
 _NORM1 = ("input_layernorm", "attention_norm", "ln_1", "pre_attention_layernorm")
 _NORM2 = ("post_attention_layernorm", "ffn_norm", "ln_2", "pre_mlp_layernorm")
 _MLP = ("mlp", "ffn", "feed_forward", "block_sparse_moe")
+
+
+class LayerView:
+    """Layer `layer`'s entry of a shared or composite prompt cache."""
+    __slots__ = ("entry", "layer")
+
+    def __init__(self, entry, layer: int):
+        self.entry, self.layer = entry, layer
+
+
+@contextmanager
+def patched_attrs(*patches):
+    """Temporarily replace `(obj, name, value)` attributes and restore them."""
+    applied = []
+    try:
+        for obj, name, val in patches:
+            orig = getattr(obj, name)
+            setattr(obj, name, val)
+            applied.append((obj, name, orig))
+        yield
+    finally:
+        for obj, name, orig in reversed(applied):
+            setattr(obj, name, orig)
+
+
+class VlmTextModel(nn.Module):
+    """Wrap an mlx-vlm language_model as an mlx-lm-shaped text model."""
+
+    def __init__(self, lm, model_type: str, cfg, fields: tuple[str, ...]):
+        super().__init__()
+        self.language_model = lm
+        self.model_type = model_type
+        self.args = SimpleNamespace(
+            model_type=model_type,
+            **{k: getattr(cfg, k) for k in fields})
+
+    @property
+    def layers(self):
+        return self.language_model.layers
+
+    def make_cache(self):
+        return self.language_model.make_cache()
+
+    def forward(self, inputs, cache=None, **kw):
+        return self.language_model(inputs, cache=cache, **kw)
+
+    def __call__(self, inputs, cache=None, **kw):
+        return self.forward(inputs, cache=cache, **kw).logits
 
 
 def token_ids(tok) -> mx.array:
@@ -491,23 +542,63 @@ class VlmDrafter:
         draft.bind(_vlm_target(model, cfg))
         self.cache = None
         self.pending = []
+        self._drop = 0
 
     def reset(self) -> None:
         self.cache = self.head.make_cache()
         self.pending = []
+        self._drop = 0
+
+    def _pending_parts(self) -> list:
+        drop = getattr(self, "_drop", 0)
+        if not self.pending or not drop:
+            return list(self.pending)
+        return [self.pending[0][:, drop:]] + self.pending[1:]
 
     def prime_pairs(self, hidden, next_ids=None) -> None:
-        if hidden.shape[1]:
+        m = int(hidden.shape[1])
+        if not m:
+            return
+        keep = self._keep
+        if keep is None:
             self.pending.append(hidden)
-            if self._keep is not None:
-                tail = mx.concatenate(self.pending, axis=1)[:, -self._keep:]
-                self.pending = [tail]
+            return
+        if keep <= 0:
+            self.pending = []
+            self._drop = 0
+            return
+        if m >= keep:
+            # Detach oversized prefill chunks into a compact `keep`-row buffer
+            # so the full chunk Metal allocation can be freed immediately.
+            if m > keep:
+                hidden = mx.array(hidden[:, -keep:])
+                mx.eval(hidden)
+            self.pending = [hidden]
+            self._drop = 0
+            return
+        # Track the trimmed prefix via an integer offset `_drop` on pending[0]
+        # instead of chaining lazy slice or concat ops while gated off.
+        self.pending.append(hidden)
+        drop = getattr(self, "_drop", 0)
+        excess = sum(int(h.shape[1]) for h in self.pending) - drop - keep
+        while excess > 0 and self.pending:
+            head_rem = int(self.pending[0].shape[1]) - drop
+            if excess >= head_rem:
+                self.pending.pop(0)
+                excess -= head_rem
+                drop = 0
+            else:
+                drop += excess
+                excess = 0
+        self._drop = drop
 
     def draft(self, pairs, depth: int):
         if self.cache is None or not pairs or depth <= 0:
             return [], []
-        hidden = mx.concatenate(self.pending + [h for h, _ in pairs], axis=1)
+        hidden = mx.concatenate(self._pending_parts() + [h for h, _ in pairs],
+                                axis=1)
         self.pending = []
+        self._drop = 0
         probs = []
 
         def greedy(logits):
@@ -581,21 +672,19 @@ def checkpoint_head(model_dir) -> str | None:
     """The model directory if its checkpoint carries a draft head this
     module loads (HEAD_K's model types: `mtp.` tensors in the shards, or an
     mtp.safetensors beside them), else None."""
-    import json
     from pathlib import Path
 
     root = Path(model_dir)
     try:
-        mt = json.loads((root / "config.json").read_text()).get("model_type")
-    except OSError:
+        mt = read_config(root).get("model_type")
+    except (OSError, ValueError):
         return None
     if mt not in HEAD_K:
         return None
     if (root / "mtp.safetensors").exists():
         return str(root)
     try:
-        names = json.loads(
-            (root / "model.safetensors.index.json").read_text())["weight_map"]
+        names = read_weight_map(root)
     except (OSError, KeyError, ValueError):
         return None
     if any(k.startswith("mtp.") or ".mtp." in k for k in names):
@@ -608,9 +697,6 @@ def default_draft(model_dir, head: str | None = "auto", k: int | None = None):
     --draft-k: "auto" is the checkpoint's own head when it carries one, "none"
     plain decoding, anything else a directory; k defaults to the model type's
     in HEAD_K, else 4."""
-    import json
-    from pathlib import Path
-
     if head == "auto":
         head = checkpoint_head(model_dir)
     elif head == "none":
@@ -618,9 +704,8 @@ def default_draft(model_dir, head: str | None = "auto", k: int | None = None):
     if not head:
         return None, 0
     try:
-        mt = json.loads((Path(model_dir) / "config.json").read_text()).get(
-            "model_type")
-    except OSError:
+        mt = read_config(model_dir).get("model_type")
+    except (OSError, ValueError):
         mt = None
     return head, k or HEAD_K.get(mt, 4)
 

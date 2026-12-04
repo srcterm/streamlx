@@ -66,9 +66,16 @@ from mlx_vlm.models.deepseek_v41.language import (
 )
 
 from . import chat_formats
-from .pipeline_adapters import StandardMoEAdapter, capture_layer_outputs, token_ids
+from .pipeline_adapters import (
+    LayerView,
+    StandardMoEAdapter,
+    VlmTextModel,
+    capture_layer_outputs,
+    patched_attrs,
+    token_ids,
+)
 from .stindex import DS_PROJ as _W
-from .stindex import default_group_size
+from .stindex import default_group_size, read_weight_map
 
 # what the server's prompt cache bounds itself with
 DeepseekV41Cache.nbytes = property(lambda c: cache_nbytes(c.state))
@@ -144,8 +151,7 @@ def _embedding_from_disk(lm, model_dir: str) -> None:
             or getattr(lm.config, "tie_word_embeddings", False)):
         return
     root = Path(model_dir)
-    wmap = json.loads((root / "model.safetensors.index.json").read_text())
-    name = wmap["weight_map"].get(_EMBED_KEY)
+    name = read_weight_map(root).get(_EMBED_KEY)
     if name is None:
         return
     with (root / name).open("rb") as f:
@@ -155,27 +161,14 @@ def _embedding_from_disk(lm, model_dir: str) -> None:
         lm.embed_tokens = SSDEmbedding(root / name, n, t)
 
 
-class V41Text(nn.Module):
+class V41Text(VlmTextModel):
     """mlx-vlm's deepseek_v41 language model as an mlx-lm-shaped text model."""
 
     def __init__(self, lm):
-        super().__init__()
-        self.language_model = lm
-        self.model_type = "deepseek_v41"
-        self.args = SimpleNamespace(model_type="deepseek_v41", **{
-            k: getattr(lm.config, k)
-            for k in ("hidden_size", "num_hidden_layers", "vocab_size",
-                      "num_experts_per_tok", "n_routed_experts")})
-
-    @property
-    def layers(self):
-        return self.language_model.layers
-
-    def make_cache(self):
-        return self.language_model.make_cache()
-
-    def __call__(self, inputs, cache=None, **kw):
-        return self.language_model(inputs, cache=cache, **kw).logits
+        super().__init__(
+            lm, "deepseek_v41", lm.config,
+            ("hidden_size", "num_hidden_layers", "vocab_size",
+             "num_experts_per_tok", "n_routed_experts"))
 
 
 def load_v41(model_dir, tokenizer_config=None, model_config=None):
@@ -205,13 +198,11 @@ def load_v41(model_dir, tokenizer_config=None, model_config=None):
         loaded.update(out)
         return out
 
-    vu.load_config, dsm.Model.sanitize = load_config, oq_sanitize
-    try:
+    with patched_attrs((vu, "load_config", load_config),
+                       (dsm.Model, "sanitize", oq_sanitize)):
         # strict=False only for the vision encoder this text model drops;
         # every language-model parameter is checked below
         vlm = vu.load_model(Path(model_dir), lazy=True, strict=False)
-    finally:
-        vu.load_config, dsm.Model.sanitize = orig, sanitize
     lm = vlm.language_model
     # mlx-vlm also puts the whole lazy tables back into the parameter tree,
     # where evaluating the trunk would read all of them: drop them. Lookups
@@ -268,11 +259,7 @@ def _engram_apply(eg, x, rows, token_mask):
 
 
 # -- adapter -------------------------------------------------------------------
-class V41View:
-    """Layer l of the shared cache, as the core's per-layer cache handle."""
-
-    def __init__(self, entry, layer: int):
-        self.entry, self.layer = entry, layer
+V41View = LayerView
 
 
 class V41Adapter(StandardMoEAdapter):

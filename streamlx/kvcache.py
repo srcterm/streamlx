@@ -474,7 +474,26 @@ def settled_bytes(c) -> int:
     after a prompt chunk holds the chunk too until then: _window)."""
     if type(c).__name__ == "CacheList":
         return sum(settled_bytes(m) for m in c.caches)
-    return _window(c).nbytes
+    if (type(c).__name__ == "RotatingKVCache"
+            and getattr(c, "keys", None) is not None):
+        n, size = c.keys.shape[2], c.max_size
+        if n > size and c._idx == n:
+            return c.nbytes * size // n
+    return c.nbytes
+
+
+def _group_by_prefix(prefixes: set[str], keys) -> dict[str, list[str]]:
+    """Map each leaf cache prefix in `prefixes` to its keys in O(N_keys)."""
+    out: dict[str, list[str]] = {p: [] for p in prefixes}
+    for k in keys:
+        idx = k.find(".")
+        while idx != -1:
+            p = k[:idx + 1]
+            if p in out:
+                out[p].append(k)
+                break
+            idx = k.find(".", idx + 1)
+    return out
 
 
 def _layout(specs) -> list:
@@ -493,7 +512,8 @@ def _caches(specs, prefix: str = ""):
             yield f"{prefix}{i}.", s
 
 
-def _rebuild(prefix: str, spec: dict, old: dict, arrays: dict, n: int):
+def _rebuild(prefix: str, spec: dict, old: dict, arrays: dict,
+             by_prefix: dict[str, list[str]], n: int):
     """The cache stored under `prefix` from a restore's arrays ({name:
     array}): `spec` its spec in the newest segment, `old` in the last whole
     one (the same layout), n the tokens restored. (Not a closure of the
@@ -501,11 +521,10 @@ def _rebuild(prefix: str, spec: dict, old: dict, arrays: dict, n: int):
     arrays, a restored cache's rows, until the garbage collector ran.)"""
     cls = _cls(spec["cls"])
     if "members" in spec:     # a CacheList: its members, rebuilt
-        return cls(*(_rebuild(f"{prefix}{j}.", m, o, arrays, n)
+        return cls(*(_rebuild(f"{prefix}{j}.", m, o, arrays, by_prefix, n)
                      for j, (m, o) in enumerate(zip(spec["members"],
                                                     old["members"]))))
-    leaves = [(k[len(prefix):], a) for k, a in arrays.items()
-              if k.startswith(prefix)]
+    leaves = [(k[len(prefix):], arrays[k]) for k in by_prefix.get(prefix, ())]
     src = spec if spec["sliced"] else old
     leaves += list(src["scalars"].items())
     state = tree_unflatten(leaves)
@@ -910,8 +929,11 @@ class PagedPromptCache:
             if len(kinds) != 1:   # e.g. KV quantized from some point on
                 raise ValueError("segments of different cache layouts")
             stored = [self._arrays(h, m) for h, m, _ in files]
+            leaf_caches = list(_caches(metas[-1]["layers"]))
+            by_prefix = _group_by_prefix({p for p, _ in leaf_caches},
+                                         stored[-1])
             jobs = []            # (segment, name, axis, at row, rows)
-            for prefix, spec in _caches(metas[-1]["layers"]):
+            for prefix, spec in leaf_caches:
                 cls = _cls(spec["cls"])
                 axes = _LEAF_AXIS.get(spec["cls"].rpartition(".")[2], {})
                 # a KVCache's rows go in a buffer with the room its updates
@@ -919,7 +941,7 @@ class PagedPromptCache:
                 # the next token would copy every row into a new buffer
                 step = (getattr(cls, "step", 0) if cls.__name__ == "KVCache"
                         else 0)
-                for key in [k for k in stored[-1] if k.startswith(prefix)]:
+                for key in by_prefix[prefix]:
                     if not spec["sliced"]:
                         tag, shape = stored[whole - 1][key]
                         arrays[key] = mx.zeros(shape, _MX[tag])
@@ -981,8 +1003,8 @@ class PagedPromptCache:
             _all_done(futs)    # (a failed read: the others write on first)
             for f in futs:
                 f.result()
-            return [_rebuild(f"{i}.", s, o, arrays, n) for i, (s, o) in
-                    enumerate(zip(metas[-1]["layers"],
+            return [_rebuild(f"{i}.", s, o, arrays, by_prefix, n)
+                    for i, (s, o) in enumerate(zip(metas[-1]["layers"],
                                   metas[whole - 1]["layers"]))], n
         finally:
             _all_done(futs)    # no thread still reads a file or writes a view

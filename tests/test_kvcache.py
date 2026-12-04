@@ -456,6 +456,20 @@ class Memory(_Case):
         self.assertEqual(len(pc), 1)
         self.assertLess(tracemalloc.get_traced_memory()[0], 2**20)
 
+    def test_settled_bytes_matches_window_without_calling_it(self):
+        """settled_bytes gives the bytes _window(c) holds, without calling
+        _window. (No copy is saved: nbytes of the lazy window is shape-only;
+        this checks the value.)"""
+        from mlx_lm.models.cache import RotatingKVCache
+
+        c = RotatingKVCache(max_size=8, keep=0)
+        kv = mx.zeros((1, 2, 32, 16), dtype=mx.float32)
+        c.update_and_fetch(kv, kv)
+        want = kvcache._window(c).nbytes
+        with mock.patch.object(kvcache, "_window",
+                               side_effect=AssertionError("should not copy")):
+            self.assertEqual(kvcache.settled_bytes(c), want)
+
 
 if __name__ == "__main__":
     unittest.main()

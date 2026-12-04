@@ -34,11 +34,12 @@ vocabulary only enters a proposal's probability.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import mlx.core as mx
 from mlx import nn
+
+from .stindex import read_config
 
 BITS = 4     # the head's projections in RAM: 1.0 GiB (8: 1.7, None = bf16: 3.2)
 _PART = 512  # context positions projected at a time
@@ -260,7 +261,7 @@ class Inkling2Draft:
 
     def __init__(self, model, model_dir: str, bits: int | None = BITS):
         root = Path(model_dir)
-        cfg = json.loads((root / "config.json").read_text())["mtp_config"]
+        cfg = read_config(root)["mtp_config"]
         if cfg.get("markov_head_type") != "rnn_hidden":
             raise ValueError(f"{root}: draft head with a "
                              f"{cfg.get('markov_head_type')!r} Markov head")
