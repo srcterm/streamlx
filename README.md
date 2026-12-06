@@ -16,7 +16,7 @@ That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding a
 
 ![How streamlx serves a request](docs/pipeline.svg)
 
-- **Pipelined expert fetching.** A checkpoint's MTP draft head puts several tokens in flight one layer apart, so one token's expert reads hide behind the others' compute. Greedy output is unchanged, and a gate keeps plain decoding where that is faster ([paper](docs/pipelined-expert-fetching.pdf)).
+- **Pipelined expert fetching.** A checkpoint's MTP draft head puts several tokens in flight, staggered across each layer's routing boundary, so one token's expert reads hide behind the others' compute. Greedy output is unchanged, and a gate keeps plain decoding where that is faster ([paper](docs/pipelined-expert-fetching.pdf)).
 - **Lookup drafts.** Where a reply repeats the conversation (a file written out again with an edit, a quoted function, a tool's output), the tokens that followed there are drafted and checked like a draft head's, with or without a head. Inkling-2-Mini writes a file from the prompt out again at 48 tok/s instead of 19.8.
 - **Eviction by rank.** Where a layer's reads are slow enough to pay for it, a missed expert evicts the one the layer's router has ranked lowest lately, not the least recently used one. Inkling-2-Small reads 5.5% fewer bytes and decodes 6% faster.
 - **Reads overlap compute.** A missed expert is read straight into its pool slot by parallel threads while the experts already in RAM run. Prefill reads each layer's experts once per chunk, the next layer's while this one computes.
@@ -36,7 +36,7 @@ That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding a
 | DeepSeek-V4.1-Flash, oQ2.5e | 343 GB | 8.9–10.7 GiB | 14 tok/s | 1.7–2.0 tok/s | 24.0 GiB |
 | Inkling-2-Small, oQ2e | 181 GB | 13.3–15.1 GiB | 26 tok/s | 1.3–1.5 tok/s | 23.9 GiB |
 
-A model larger than RAM is bound by the drive: more memory or a faster SSD drive means **more speed**. A model that fits is read into the pools at load and runs at mlx-lm's speed.
+A model larger than RAM is bound by the drive: more memory or a faster SSD means **more speed**. A model that fits is read into the pools at load and runs at mlx-lm's speed.
 
 ## Options
 
