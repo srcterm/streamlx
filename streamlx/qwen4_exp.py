@@ -1,16 +1,21 @@
-"""Qwen3.8-Flash-Next (`qwen4_exp`), through mlx-vlm's model (mlx-lm has none):
-the checkpoint loader, its draft head and the pipeline adapter. Needs mlx-vlm.
+"""Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4 (`qwen4_moe`: the same model at
+other sizes), through mlx-vlm's model (mlx-lm has none): the checkpoint loader,
+its draft head and the pipeline adapter. Needs mlx-vlm (Qwen4: 0.8.3 or later).
 
 Loader. mlx-vlm builds the model; `load_qwen4_exp` only
-  - keeps the PLE table (30 GiB) out of the parameter tree: mlx-vlm's external
-    PLE storage reads the rows a token needs from the checkpoint's byte ranges
-    (here with parallel preads of exactly their bytes, not its memmap's page
-    faults one at a time). An oQ export stores those rows unscaled, with one
-    `weight_scale` for the table, which that storage doesn't know about:
-    applied here,
+  - keeps the PLE table (Qwen3.8's 30 GiB, Qwen4-35B-A3B's 12) out of the
+    parameter tree: mlx-vlm's external PLE storage reads the rows a token needs
+    from the checkpoint's byte ranges (here with parallel preads of exactly
+    their bytes, not its memmap's page faults one at a time). An oQ export
+    stores those rows unscaled, with one `weight_scale` for the table, which
+    that storage doesn't know about: applied here,
   - turns off mlx-vlm's single-token decode path, which inlines the expert
     gather and so can't stream: decode runs the blocks prefill runs,
-  - wraps the language model as a text model: `layers`, `make_cache`, logits.
+  - wraps the language model as a text model: `layers`, `make_cache`, logits,
+  - loads the tokenizer without code from the model repository: a Qwen4
+    checkpoint's own tokenizer is Python (`trust_remote_code`), so it loads
+    Qwen's `tokenizer-compat/` beside it (tokenizer.json and a Jinja chat
+    template) unless --trust-remote-code is given.
 
 Draft head. The checkpoint's own `mtp.*` tensors in mlx-vlm's drafter, resident,
 at the bits the checkpoint records for them: `load_head`, `--draft-head` being
@@ -23,6 +28,7 @@ finish() runs the MoE and the inject, both with the block's own modules.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -302,6 +308,41 @@ class Qwen4ExpText(VlmTextModel):
         return self.language_model(inputs, cache=cache, **kw)
 
 
+def _tokenizer_dir(root: Path, tokenizer_config: dict) -> Path:
+    """Where the tokenizer loads from: the checkpoint, or its tokenizer-compat/
+    when the checkpoint's tokenizer is Python code from the model repository
+    (Qwen4's) and trust_remote_code is off. Qwen ships tokenizer-compat/ with
+    that tokenizer: the same token ids, except that a control token's text
+    inside a message (a literal "<think>") reads as the control token."""
+    try:
+        own = json.loads((root / "tokenizer_config.json").read_text())
+    except (OSError, ValueError):
+        return root
+    if ("AutoTokenizer" not in (own.get("auto_map") or {})
+            or tokenizer_config.get("trust_remote_code")):
+        return root
+    compat = root / "tokenizer-compat"
+    if (compat / "tokenizer.json").exists():
+        return compat
+    raise ValueError(
+        f"{root}: its tokenizer is Python code from the model repository. Add "
+        "the original repository's tokenizer-compat/ folder, which has none "
+        "(Qwen4-35B-A3B: hf download Qwen/Qwen4-35B-A3B --include "
+        f"'tokenizer-compat/*' --local-dir {root}), or pass "
+        "--trust-remote-code to run that code")
+
+
+def _eos_ids(root: Path, cfg: dict):
+    """The stop tokens as mlx-lm's load_config takes them: the eos_token_id of
+    generation_config.json over config.json's (Qwen4's config.json has none at
+    the top: [<|im_end|>, <|endoftext|>] are in its generation config)."""
+    try:
+        gen = json.loads((root / "generation_config.json").read_text())
+    except (OSError, ValueError):
+        gen = {}
+    return gen.get("eos_token_id") or cfg.get("eos_token_id")
+
+
 def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
     """load_streaming_model's loader for these checkpoints."""
     import mlx_vlm.utils as vu
@@ -330,8 +371,10 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
     text = Qwen4ExpText(lm)
     try:
         _ple_rows(lm, root)
-        tok = load_tokenizer(root, tokenizer_config_extra=tokenizer_config or {},
-                             eos_token_ids=cfg.get("eos_token_id"))
+        tokenizer_config = tokenizer_config or {}
+        tok = load_tokenizer(_tokenizer_dir(root, tokenizer_config),
+                             tokenizer_config_extra=tokenizer_config,
+                             eos_token_ids=_eos_ids(root, cfg))
     except BaseException:
         text.close()
         raise

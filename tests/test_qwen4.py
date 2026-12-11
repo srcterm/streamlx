@@ -1,0 +1,89 @@
+"""Qwen4 (qwen4_moe) checkpoints through the Qwen3.8 loader: the loader and
+draft-head dispatch, the tokenizer directory and the stop tokens. Files only:
+no model is built."""
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HAS_VLM = importlib.util.find_spec("mlx_vlm") is not None
+
+
+def _write(root: Path, name: str, obj) -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj))
+
+
+@unittest.skipUnless(HAS_VLM, "needs mlx-vlm")
+class Qwen4Checkpoint(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        _write(self.root, "config.json", {
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text",
+                            "eos_token_id": 248044}})
+        _write(self.root, "model.safetensors.index.json", {"weight_map": {
+            "language_model.model.layers.0.mlp.switch_mlp.up_proj.weight":
+                "model-00001.safetensors",
+            "mtp.layers.0.mlp.switch_mlp.up_proj.weight":
+                "model-00001.safetensors"}})
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_loader_and_draft_head(self):
+        from streamlx.integrate import _checkpoint_loader
+        from streamlx.pipeline_adapters import default_draft
+        from streamlx.qwen4_exp import load_qwen4_exp
+
+        if importlib.util.find_spec("mlx_vlm.models.qwen4_moe") is None:
+            with self.assertRaisesRegex(ImportError, "0.8.3"):
+                _checkpoint_loader(str(self.root))
+        else:
+            self.assertIs(_checkpoint_loader(str(self.root)), load_qwen4_exp)
+        with mock.patch("streamlx.integrate.importlib.util.find_spec",
+                        return_value=None):
+            with self.assertRaisesRegex(ImportError, "0.8.3"):
+                _checkpoint_loader(str(self.root))
+        self.assertEqual(default_draft(str(self.root)), (str(self.root), 3))
+        self.assertEqual(default_draft(str(self.root), "none"), (None, 0))
+
+    def test_tokenizer_dir(self):
+        from streamlx.qwen4_exp import _tokenizer_dir
+
+        # a tokenizer without code loads from the checkpoint
+        _write(self.root, "tokenizer_config.json", {"eos_token": "<|im_end|>"})
+        self.assertEqual(_tokenizer_dir(self.root, {}), self.root)
+        # Qwen4's: Python code from the repository
+        _write(self.root, "tokenizer_config.json", {"auto_map": {
+            "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}})
+        with self.assertRaisesRegex(ValueError, "tokenizer-compat"):
+            _tokenizer_dir(self.root, {})
+        self.assertEqual(
+            _tokenizer_dir(self.root, {"trust_remote_code": True}), self.root)
+        _write(self.root, "tokenizer-compat/tokenizer.json", {})
+        self.assertEqual(_tokenizer_dir(self.root, {}),
+                         self.root / "tokenizer-compat")
+        self.assertEqual(
+            _tokenizer_dir(self.root, {"trust_remote_code": True}), self.root)
+
+    def test_eos_ids(self):
+        from streamlx.qwen4_exp import _eos_ids
+
+        cfg = json.loads((self.root / "config.json").read_text())
+        self.assertIsNone(_eos_ids(self.root, cfg))
+        _write(self.root, "generation_config.json",
+               {"eos_token_id": [248046, 248044]})
+        self.assertEqual(_eos_ids(self.root, cfg), [248046, 248044])
+        # Qwen3.8's config.json names them too; the generation config wins,
+        # as in mlx-lm's load_config
+        self.assertEqual(_eos_ids(self.root, {"eos_token_id": 1}),
+                         [248046, 248044])
+
+
+if __name__ == "__main__":
+    unittest.main()
