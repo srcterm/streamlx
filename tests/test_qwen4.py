@@ -85,5 +85,64 @@ class Qwen4Checkpoint(unittest.TestCase):
                          [248046, 248044])
 
 
+QWEN4_RESPONSE = {   # tokenizer-compat/tokenizer_config.json's, its parts
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "reasoning_content": {"open": "<think>", "close": "</think>",
+                              "content": "text"},
+        "tool_calls": {"open_pattern": "<tool_call>\\r?\\n<function=(?P<name>.*?)>",
+                       "close": "</tool_call>", "repeats": True,
+                       "content": "xml-inline"},
+        "content": {"close_pattern": "<\\|im_end\\|>\\s*", "content": "text"}}}
+INKLING2_RESPONSE = {
+    "start_anchor_pattern": "",
+    "fields": {
+        "reasoning_content": {
+            "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>",
+            "close": "<|end_message|>", "content": "text"},
+        "content": {
+            "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_text\\|>",
+            "close": "<|end_message|>", "content": "text"},
+        "tool_calls": {
+            "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_invoke_tool_json\\|>",
+            "close": "<|end_message|>", "content": "json"}}}
+
+
+class ReplyFraming(unittest.TestCase):
+    def _tokenizer(self, template, added):
+        import types
+
+        return types.SimpleNamespace(
+            init_kwargs={"response_template": template},
+            response_transitions=None,
+            get_added_vocab=lambda: {t: i for i, t in enumerate(added)})
+
+    def test_qwen4_left_to_mlx_lm(self):
+        """Qwen4's answer is plain text after the header and its tool calls
+        open with a text pattern: framing would drop both, so it doesn't
+        frame, and mlx-lm parses the reply as Qwen3.8's."""
+        from streamlx.chat_formats import reply_framing
+
+        tok = self._tokenizer(QWEN4_RESPONSE, [
+            "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<|im_start|>", "<|im_end|>"])
+        self.assertFalse(reply_framing(tok))
+        self.assertFalse(hasattr(tok, "_response_format"))
+        self.assertFalse(hasattr(tok, "_tool_parser"))
+
+    def test_inkling2_framed(self):
+        from streamlx.chat_formats import reply_framing
+
+        tok = self._tokenizer(INKLING2_RESPONSE, [
+            "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+            "<|content_invoke_tool_json|>", "<|end_message|>"])
+        self.assertTrue(reply_framing(tok))
+        trans = tok._response_format["transitions"]
+        self.assertEqual(sorted(trans), ["header", "normal", "reasoning", "tool"])
+        self.assertEqual(tok._tool_call_start, "<|content_invoke_tool_json|>")
+        self.assertEqual(tok._tool_parser('{"name": "ls", "arguments": {}}'),
+                         {"name": "ls", "arguments": {}})
+
+
 if __name__ == "__main__":
     unittest.main()
