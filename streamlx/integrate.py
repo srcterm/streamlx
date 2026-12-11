@@ -1028,6 +1028,14 @@ def _routed_topk(model_dir: str, default: int = 8) -> int:
     return default
 
 
+def _vlm_hint(model: str, version: str) -> str:
+    """What to run when `model`'s code in mlx-vlm is missing: an upgrade to
+    the release that has it (a plain `pip install` leaves an older mlx-vlm
+    as it is)."""
+    return (f"{model} needs mlx-vlm {version} or later: "
+            f"pip install -U 'mlx-vlm>={version}'")
+
+
 def _checkpoint_loader(model_dir: str):
     """The loader for a checkpoint mlx-lm can't run: DeepSeek-V4.1 with Engram
     layers (mlx-lm refuses them), Qwen3.8 and Qwen4 (not in mlx-lm): mlx-vlm
@@ -1045,19 +1053,20 @@ def _checkpoint_loader(model_dir: str):
         try:
             from .deepseek_v41 import load_v41
         except ImportError as e:
-            raise ImportError("DeepSeek-V4.1 with Engram layers needs mlx-vlm: "
-                              "pip install mlx-vlm") from e
+            raise ImportError(_vlm_hint("DeepSeek-V4.1 with Engram layers",
+                                        "0.7.12")) from e
         return load_v41
     if cfg.get("model_type") in ("qwen4_exp", "qwen4_moe"):
+        qwen4 = cfg["model_type"] == "qwen4_moe"
+        hint = (_vlm_hint("Qwen4", "0.8.3") if qwen4
+                else _vlm_hint("Qwen3.8", "0.7.12"))
         try:
             from .qwen4_exp import load_qwen4_exp
         except ImportError as e:
-            raise ImportError("Qwen3.8 and Qwen4 need mlx-vlm: "
-                              "pip install mlx-vlm") from e
-        vlm_qwen4 = importlib.util.find_spec("mlx_vlm.models.qwen4_moe")
-        if cfg["model_type"] == "qwen4_moe" and vlm_qwen4 is None:
-            raise ImportError("Qwen4 needs mlx-vlm 0.8.3 or later: "
-                              "pip install -U 'mlx-vlm>=0.8.3'")
+            raise ImportError(hint) from e
+        if (qwen4 and importlib.util.find_spec("mlx_vlm.models.qwen4_moe")
+                is None):
+            raise ImportError(hint)
         return load_qwen4_exp
     if cfg.get("model_type") in ("inkling2", "inkling2_loop"):
         try:

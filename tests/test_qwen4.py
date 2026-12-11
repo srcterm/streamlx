@@ -3,6 +3,7 @@ draft-head dispatch, the tokenizer directory and the stop tokens. Files only:
 no model is built."""
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,30 @@ class Qwen4Checkpoint(unittest.TestCase):
                 _checkpoint_loader(str(self.root))
         self.assertEqual(default_draft(str(self.root)), (str(self.root), 3))
         self.assertEqual(default_draft(str(self.root), "none"), (None, 0))
+
+    def test_install_hints(self):
+        """With a model's code missing from mlx-vlm (streamlx's module for it
+        fails to import), the error names an upgrade to the release that has
+        it: a plain `pip install` leaves an older mlx-vlm as it is."""
+        from streamlx.integrate import _checkpoint_loader
+
+        qwen38, v41 = self.root / "qwen38", self.root / "v41"
+        _write(qwen38, "config.json", {"model_type": "qwen4_exp"})
+        _write(v41, "config.json", {"model_type": "deepseek_v41",
+                                    "text_config": {"engram_layer_ids": [1]}})
+        for root, module, model, version in (
+                (self.root, "qwen4_exp", "Qwen4", "0.8.3"),
+                (qwen38, "qwen4_exp", "Qwen3.8", "0.7.12"),
+                (v41, "deepseek_v41", "DeepSeek-V4.1 with Engram layers",
+                 "0.7.12")):
+            with self.subTest(model=model), mock.patch.dict(
+                    sys.modules, {f"streamlx.{module}": None}):
+                with self.assertRaises(ImportError) as raised:
+                    _checkpoint_loader(str(root))
+                self.assertEqual(
+                    str(raised.exception),
+                    f"{model} needs mlx-vlm {version} or later: "
+                    f"pip install -U 'mlx-vlm>={version}'")
 
     def test_tokenizer_dir(self):
         from streamlx.qwen4_exp import _tokenizer_dir
