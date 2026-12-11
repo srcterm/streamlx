@@ -4,11 +4,13 @@ size, the cache kind and the drafts that turn out wrong."""
 import importlib.util
 import unittest
 from collections import OrderedDict
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import mlx.core as mx
 import numpy as np
+from mlx import nn
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 
 import toy
@@ -336,14 +338,41 @@ class OneForward(unittest.TestCase):
                 adapter_for(m, SimpleNamespace(tap_layers=(3,)))
 
 
+class _KeywordOnly(nn.Module):
+    """An attention as mlx-lm's new cache API (#2135) has it: mask and cache
+    keyword-only (`def __call__(self, x, *, mask=None, cache)`)."""
+
+    def __init__(self, attn):
+        super().__init__()
+        self.attn = attn
+
+    def __call__(self, x, *, mask=None, cache=None):
+        return self.attn(x, mask=mask, cache=cache)
+
+
+@contextmanager
+def _keyword_only_attention(ad):
+    """The adapter's layers with keyword-only attentions while it runs."""
+    kept = [getattr(layer, ad._attn) for layer in ad.layers]
+    for layer, attn in zip(ad.layers, kept):
+        setattr(layer, ad._attn, _KeywordOnly(attn))
+    try:
+        yield
+    finally:
+        for layer, attn in zip(ad.layers, kept):
+            setattr(layer, ad._attn, attn)
+
+
 class LayerShapes(unittest.TestCase):
     """With no draft head, copies stream through the standard adapter's
     split only where it computes what the model's own forward does
     (pipeline_adapters._SPLIT): checked on a tiny random model of each such
-    mlx-lm type. Any other gets WholeModelAdapter, the model's own forward:
-    copies in one forward while every expert is held, plain steps while they
-    stream (HunYuan's attention also returns its keys and values, for the
-    next layer). A model the loader holds whole gets no decoder."""
+    mlx-lm type, the split passing each attention its mask and cache as
+    keywords, as mlx-lm #2135's keyword-only layers need. Any other gets
+    WholeModelAdapter, the model's own forward: copies in one forward while
+    every expert is held, plain steps while they stream (HunYuan's attention
+    also returns its keys and values, for the next layer). A model the
+    loader holds whole gets no decoder."""
 
     def test_split_is_the_forward(self):
         from streamlx.pipeline_adapters import (_SPLIT, StandardMoEAdapter,
@@ -368,8 +397,10 @@ class LayerShapes(unittest.TestCase):
                     want = m(mx.array([[tok]]), cache=own)[0, -1]
                     ids, h, pos = ad.prep(tok, len(PROMPT) + i)
                     ctx = ad.masks(h, split)
-                    for l in range(len(ad.layers)):
-                        h = ad.finish(l, ad.begin(l, h, ids, ctx, split, pos))
+                    with _keyword_only_attention(ad):
+                        for l in range(len(ad.layers)):
+                            h = ad.finish(l, ad.begin(l, h, ids, ctx, split,
+                                                      pos))
                     self.assertTrue(bool(mx.array_equal(ad.logits(h)[0, -1],
                                                         want)))
                     tok = toy.pick(want)

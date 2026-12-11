@@ -2,7 +2,7 @@
 
 Covers the common mlx-lm layer shape
 
-    r = attn(norm1(x), mask, cache);  h = x + r
+    r = attn(norm1(x), mask=mask, cache=cache);  h = x + r
     r = mlp(norm2(h));                out = h + r
 
 with a MoE block that calls ``switch_mlp(x, inds)`` somewhere inside
@@ -212,7 +212,9 @@ class StandardMoEAdapter:
     def begin(self, l, h, ids, ctx, cache, pos):
         layer = self.layers[l]
         attn = getattr(layer, self._attn)
-        r = attn(getattr(layer, self._norm1)(h), ctx, cache[l])
+        # mask and cache as keywords: mlx-lm's new cache API (#2135) makes them
+        # keyword-only, and every mlx-lm release so far uses the same names
+        r = attn(getattr(layer, self._norm1)(h), mask=ctx, cache=cache[l])
         h2 = h + r
         blk = getattr(layer, self._mlp, None)
         xn = getattr(layer, self._norm2)(h2)
