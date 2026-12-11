@@ -17,7 +17,8 @@ Formats: deepseek_v41.
 Reply framing (reply_framing). A model that writes its own message framing
 (Inkling 2) describes it in its tokenizer's response_template; mlx-lm's
 response format is made from that, so a server sorts a reply into reasoning,
-content and tool calls.
+content and tool calls. A template that framing can't map whole (Qwen4's) is
+left to mlx-lm.
 
 generation_suffix: the tokens a template appends to ask for an answer, where
 a prompt's history ends.
@@ -287,7 +288,9 @@ def reply_framing(tokenizer) -> bool:
     `response_template`: fields with an open pattern and a close. Give the
     tokenizer mlx-lm's response format made from it, unless it has one: the
     server's text state machine then sorts the reply into reasoning, content
-    and tool calls, and drops the framing. Returns whether it did."""
+    and tool calls, and drops the framing. Returns whether it did: not for a
+    template with a part no token opens or closes (Qwen4's tokenizer-compat,
+    whose replies mlx-lm parses as Qwen3.8's)."""
     tpl = tokenizer.init_kwargs.get("response_template")
     if not isinstance(tpl, dict) or tokenizer.response_transitions:
         return False
@@ -303,8 +306,14 @@ def reply_framing(tokenizer) -> bool:
         if field.get("open_pattern"):
             pattern = re.compile(field["open_pattern"])
             opens = [t for t in added if pattern.fullmatch(t)]
-        if state is None or not close or not opens:
+        if state is None:
             continue
+        if not close or not opens:
+            # a part no token opens or closes (Qwen4's answer, plain text
+            # after the header; its tool calls, opened by a text pattern):
+            # the framing would drop it as header text, so the reply is left
+            # to mlx-lm's own parsing
+            return False
         trans["header"] += [(t, state) for t in opens]
         trans.setdefault(state, []).append((close, "header"))
         if state == "tool":

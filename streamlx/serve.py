@@ -12,8 +12,8 @@ with streamlx: trunk resident, experts streamed from SSD on demand.
 With no options: MLX's memory is kept under 95% of the GPU working set the
 system recommends (--memory-gib), the expert pools take what that leaves
 (--budget-gib caps them), prompt caches go to ~/.cache/streamlx/kv, and a
-checkpoint that carries a draft head (Qwen3.8, DeepSeek-V4.1, Inkling 2)
-decodes pipelined with it; one without decodes plainly.
+checkpoint that carries a draft head (Qwen3.8, Qwen4, DeepSeek-V4.1,
+Inkling 2) decodes pipelined with it; one without decodes plainly.
 
 The model must be a LOCAL directory (the byte-range reader needs the shards on
 disk). Requests are handled sequentially: concurrent batching multiplies the
@@ -72,12 +72,12 @@ are.
 
 A draft head decodes greedy requests through streamlx.pipeline: K tokens in
 flight, so each token's expert reads overlap the others' compute, with plain
-decoding's output. A checkpoint that carries one (Qwen3.8, DeepSeek-V4.1,
-Inkling 2) uses it by default; --draft-head takes an mlx-vlm drafter
-directory for other models, or none for plain decoding. Inkling 2 Mini (a
-looped stack) and any model whose experts are all in memory check each
-step's drafts in one forward instead (PipelinedDecoder._mode); the text can
-then leave plain decoding's where two tokens are about tied (--draft-head
+decoding's output. A checkpoint that carries one (Qwen3.8, Qwen4,
+DeepSeek-V4.1, Inkling 2) uses it by default; --draft-head takes an mlx-vlm
+drafter directory for other models, or none for plain decoding. Inkling 2
+Mini (a looped stack) and any model whose experts are all in memory check
+each step's drafts in one forward instead (PipelinedDecoder._mode); the text
+can then leave plain decoding's where two tokens are about tied (--draft-head
 none keeps plain's). The self-gate's verdict carries across requests.
 Requests that sample, process logits or ask for logprobs decode plainly. On a
 prompt-cache hit the head's context starts at the tokens this request
@@ -782,8 +782,8 @@ def main() -> None:
                          "else plain decoding; a directory; none: plain")
     ap.add_argument("--draft-k", type=int, default=None,
                     help="tokens in flight with a draft head (default: 3 "
-                         "for Qwen3.8 and Inkling 2, 6 for DeepSeek-V4.1, "
-                         "else 4)")
+                         "for Qwen3.8, Qwen4 and Inkling 2, 6 for "
+                         "DeepSeek-V4.1, else 4)")
     ap.add_argument("--memory-gib", type=float, default=None,
                     help="keep MLX's memory (active + buffer cache) under "
                          "this by resizing the expert pools (at most "

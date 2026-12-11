@@ -664,7 +664,7 @@ def _vlm_target(model, cfg):
 
 # Model types whose checkpoints carry their own draft head, and the tokens in
 # flight that suit it.
-HEAD_K = {"qwen4_exp": 3, "deepseek_v41": 6, "inkling2": 3,
+HEAD_K = {"qwen4_exp": 3, "qwen4_moe": 3, "deepseek_v41": 6, "inkling2": 3,
           "inkling2_loop": 4}
 
 
@@ -714,7 +714,7 @@ def load_drafter(path: str, model, reader=None):
     """A pipeline drafter for `model` from an mlx-vlm drafter directory, e.g.
     `python -m mlx_vlm.split_mtp --model <checkpoint with its draft head>
     --output <dir> --q-bits 4` (Mistral Large 4's DSpark head). DeepSeek-V4.1,
-    Qwen3.8 and Inkling 2 read their heads from the checkpoint itself: `path`
+    Qwen3.8, Qwen4 and Inkling 2 read their heads from the checkpoint: `path`
     is the model directory (V4.1's streams through `reader`, the model's expert
     reader; Inkling 2's is dense and resident, 4-bit)."""
     mt = getattr(getattr(model, "args", None), "model_type", None)
