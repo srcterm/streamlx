@@ -12,17 +12,17 @@ the GPU working set the system recommends, less the model's resident part
 and 4 GiB) and give a prompt chunk's working memory room during prefill
 (integrate.prefill_plan), the prompt goes through the checkpoint's chat
 template (--raw: as it is), and a checkpoint that carries a draft head
-(Qwen3.8, DeepSeek-V4.1, Inkling 2) decodes pipelined with it.
+(Qwen3.8, Qwen4, DeepSeek-V4.1, Inkling 2) decodes pipelined with it.
 
 A draft head decodes through streamlx.pipeline: K tokens in flight, so each
 token's expert reads overlap the others' compute; greedy output identical
 to plain decoding, except where a step's drafts are checked in one forward
 (Inkling 2 Mini, or every expert in memory): there the text can take the
 other of two about tied tokens. A self-gate times drafting against plain
-decoding and keeps whichever is faster. DeepSeek-V4.1, Qwen3.8 and Inkling 2
-carry their heads in the checkpoint (--draft-head <model dir> where it is not
-the default); otherwise --draft-head is an mlx-vlm block drafter's directory,
-e.g. Mistral Large 4's DSpark head split out once with `python -m
+decoding and keeps whichever is faster. DeepSeek-V4.1, Qwen3.8, Qwen4 and
+Inkling 2 carry their heads in the checkpoint (--draft-head <model dir> where
+it is not the default); otherwise --draft-head is an mlx-vlm block drafter's
+directory, e.g. Mistral Large 4's DSpark head split out once with `python -m
 mlx_vlm.split_mtp --model <checkpoint> --output <dir> --q-bits 4`.
 A model with a head or none also drafts by copy where the reply repeats the
 prompt or itself (pipeline.Lookup; which models, and how many tokens a step:
@@ -84,8 +84,8 @@ def main() -> int:
                          "decoding; a directory; none: plain")
     ap.add_argument("--draft-k", type=int, default=None,
                     help="tokens in flight with a draft head (default: 3 "
-                         "for Qwen3.8 and Inkling 2, 6 for DeepSeek-V4.1, "
-                         "else 4)")
+                         "for Qwen3.8, Qwen4 and Inkling 2, 6 for "
+                         "DeepSeek-V4.1, else 4)")
     args = ap.parse_args()
 
     size = model_size_gb(args.model)
