@@ -48,9 +48,21 @@ A model larger than RAM is bound by the drive: more memory or a faster SSD means
 | `--budget-gib` | what the memory limit leaves | the most RAM the expert pools take |
 | `--draft-head`, `--draft-k` | the checkpoint's own head | pipelined decoding and its tokens in flight; `none` decodes plainly, without lookup drafts too |
 | `--kv-cache-dir`, `--kv-cache-gib` | `~/.cache/streamlx/kv`, half of the free space and what the caches hold, up to 32 | prompt caches on the SSD and their disk limit, all models together |
-| `--mlx-cache-gib` | 2 | cap for MLX's freed-buffer cache |
+| `--mlx-cache-gib` | 2 | GiB for MLX's freed buffers, or `auto` to size the cache per request |
 | `--prefill-step-size` | 4096 | prefill chunk; larger chunks read fewer bytes per prompt |
 | `--tokenizer-config`, `--trust-remote-code` | | passed to the tokenizer |
+
+On a tight memory budget, try `streamlx serve /path/to/model --memory-gib 9 --mlx-cache-gib auto`.
+At the start of each request, `auto` compares the prefill plans for buffer caps of
+2, 1.5, 1 and 0.5 GiB. It uses the largest cap that gives the fewest chunks for the
+uncached history. If a smaller cap cannot save a pass over the experts, it keeps
+2 GiB. The cap stays fixed for that request. The server may revise the remaining
+chunks after measuring how much memory each one used.
+When the server splits a long history into chunks shorter than 256 tokens, `auto`
+can also use the first chunk's measured peak to replan the rest.
+Different chunk boundaries can change rounding and generated text, even with greedy decoding.
+For example, an agent may request two files in separate turns instead of together.
+A number fixes the cap. With `--memory-gib 0`, `auto` stays at 2 GiB.
 
 `STREAMLX_EVICT=lru` evicts the least recently used expert, `rank` ranks every layer (default `auto`); `STREAMLX_LOOKUP=0` turns off lookup drafts; `STREAMLX_KEEPALIVE=0` turns off the small GPU jobs that keep the GPU at speed while a decode waits on reads.
 
