@@ -50,6 +50,41 @@ class BufferCache(unittest.TestCase):
         self.assertEqual(gov._cache_target(pools(), 0, 4096, 3000, 4096), G)
         self.assertEqual(gov._cache_target(pools(), G, 0, 3000, 4096), G)
 
+    def test_pools_that_hold_every_expert(self):
+        # 1,700 tokens are two chunks at 2 GiB and one at 1 GiB. The two
+        # leave 3.7 GiB of pools: with 3.5 GiB of experts they read nothing,
+        # while the one chunk would shrink the pools to 1.4 GiB and read the
+        # rest. With 4 GiB of experts the two still read less.
+        gov = serve.MemoryGovernor(memory_bytes=12 * G, margin=0,
+                                   mlx_cache_bytes=None)
+        gov.rest = 3 * G
+        for n_experts, cap in ((7, 2), (8, 2), (64, 1)):
+            with self.subTest(experts=n_experts):
+                p = {0: types.SimpleNamespace(
+                    n_slots=n_experts, min_slots=2, n_experts=n_experts,
+                    expert_bytes=G // 2, _sliced=False)}
+                self.assertEqual(gov._cache_target(p, 0, 1702, 1700, 4096),
+                                 cap * G)
+
+    @mock.patch.object(serve, "attention")
+    @mock.patch.object(serve, "mx")
+    def test_cap_that_fits(self, mx, attention):
+        # With 2.5 GiB beside decoding's share and pools of at least 1 GiB,
+        # 2 GiB would hold the pools under their floor for any history
+        # (the peak past the limit), 1.5 GiB leaves them exactly that.
+        mx.get_active_memory.return_value = 4.5 * G
+        attention.peak_memory.return_value = 4.5 * G
+        for limit, cut, cap in ((6, 1371, 1.5), (6, 100, 1.5),
+                                (5, 1371, 0.5), (4.5, 1371, 0.5)):
+            with self.subTest(limit=limit, history=cut):
+                gov = serve.MemoryGovernor(memory_bytes=limit * G, margin=0,
+                                           mlx_cache_bytes=None)
+                gov.F = 3.5 * G
+                with mock.patch.object(gov, "fit_pools"):
+                    gov.on_request(pools(), dict(prompt=[1] * (cut + 2),
+                                                 max_tokens=0), cut)
+                self.assertEqual(gov.mlx_cache_bytes, cap * G)
+
     @mock.patch.object(serve, "attention")
     @mock.patch.object(serve, "mx")
     def test_once_per_request(self, mx, attention):
@@ -94,13 +129,13 @@ class ShortPrefill(unittest.TestCase):
         self.gov = serve.MemoryGovernor(memory_bytes=6 * G, margin=0,
                                        mlx_cache_bytes=None)
         self.gov.mlx_cache_bytes = G // 2
-        self.gov.rest = self.gov.F = 3.5 * G
+        self.gov.rest = self.gov.F = self.gov.base = 3.5 * G
         self.gov.fit_pools = mock.Mock()
         self.attention = self.enterContext(mock.patch.object(serve, "attention"))
 
     def run_first(self, plan, step=4096, held=M):
         n = plan[0]
-        self.attention.peak_memory.return_value = self.gov.F + G + n * held
+        self.attention.peak_memory.return_value = self.gov.base + G + n * held
         return self.gov.on_chunk(self.p, [], n, n, plan[1:], sum(plan[1:]), step)
 
     def test_learn_from_even_split(self):
@@ -134,3 +169,16 @@ class ShortPrefill(unittest.TestCase):
                 self.assertIsNone(self.gov.pre)
                 self.run_first([300, 300])
                 self.assertEqual(self.gov.pre, M)
+
+    def test_rate_above_what_was_resident(self):
+        # Decoding's share F is 1 GiB above what was resident: decoding's
+        # own buffers. Taken above F, 229 tokens at 4.5 MiB would give
+        # 0.03 MiB a token, and the other 529 one chunk with pools that
+        # leave it 15 MiB.
+        self.gov.base, self.gov.rest = 2 * G, 3 * G
+        self.gov.F = self.gov.rest
+        self.assertEqual(self.run_first([229, 229, 300], held=4.5 * M),
+                         [265, 264])
+        self.assertEqual(self.gov.pre, 4.5 * M)
+        self.assertEqual(self.gov.fit_pools.call_args.args[1],
+                         2.5 * G - 265 * 4.5 * M)

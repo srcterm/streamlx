@@ -23,9 +23,10 @@ MLX's default buffer-cache limit is ~95% of RAM, so freed buffers are
 hoarded forever; with most of that wired for Metal, a long agent session
 runs the machine out of unpageable memory. --mlx-cache-gib caps the cache
 at 2 GiB by default. With auto, the governor lowers that cap only
-when it can plan fewer history chunks. It chooses the largest cap that
-achieves the fewest chunks (0.5 to 2 GiB in half-GiB steps) at the start
-of each request. Without a memory limit it stays at 2 GiB.
+when it can plan fewer history chunks that read fewer expert bytes, or
+when 2 GiB would leave the pools under their floor. It chooses the largest
+cap that achieves the fewest chunks (0.5 to 2 GiB in half-GiB steps) at
+the start of each request. Without a memory limit it stays at 2 GiB.
 
 --memory-gib (default: 95% of the GPU working set the system recommends; 0:
 no limit) keeps MLX's memory (active + buffer cache) under a limit by
@@ -299,17 +300,41 @@ class MemoryGovernor:
 
     def _cache_target(self, pools: dict, cb: int, tokens: int, cut: int,
                       step: int) -> int:
-        """Largest buffer allowance with the fewest planned history chunks."""
-        if not pools or cut <= PREFILL_MIN:
+        """The buffer allowance for a request: of the caps that leave the
+        pools their floor beside the first history chunk (so the projected
+        peak fits the limit; the smallest cap when none does), the largest
+        with the fewest chunks, unless those chunks would not read fewer
+        expert bytes than the largest such cap's (pools that hold every
+        expert through more, shorter chunks read none)."""
+        if not pools:
             return _CACHE_MAX
-        room = self._available(cb, tokens) - pool_floor(pools)
+        avail = self._available(cb, tokens)
+        floor = pool_floor(pools)
+        rate = self.pre or PREFILL_TOKEN_BYTES
+        every = sum(p.n_experts * p.expert_bytes for p in pools.values())
+        most = every if self.budget_bytes is None else min(every,
+                                                           self.budget_bytes)
 
-        def passes(cap):
-            return len(prefill_chunks(cut, step, self._chunk_limit(room - cap)))
+        def plan(cap):
+            sizes = (prefill_chunks(cut, step,
+                                    self._chunk_limit(avail - floor - cap))
+                     if cut > 0 else [])
+            first = sizes[0] if sizes else 0
+            # the pools beside the first chunk (pools_for); each chunk reads
+            # the experts they do not hold
+            pooled = avail - cap - (rate * first if first >= PREFILL_MIN
+                                    else 0)
+            reads = len(sizes) * max(0.0, every - min(pooled, most))
+            return len(sizes), pooled >= floor, reads
 
         # Descending so a tie keeps the larger cache. Only the chosen cap
         # reaches MLX, and it remains fixed through the rest of the request.
-        return min(range(_CACHE_MAX, 0, -_CACHE_STEP), key=passes)
+        plans = {cap: plan(cap) for cap in range(_CACHE_MAX, 0, -_CACHE_STEP)}
+        fits = [cap for cap, (_, ok, _) in plans.items() if ok]
+        if not fits:
+            return _CACHE_STEP
+        best = min(fits, key=lambda cap: plans[cap][0])
+        return best if plans[best][2] < plans[fits[0]][2] else fits[0]
 
     def _set_cache(self, target: int) -> None:
         if target == self.mlx_cache_bytes:
@@ -405,11 +430,11 @@ class MemoryGovernor:
                  later: list[int], left: int, step: int) -> list[int]:
         """--memory-gib after a prefill chunk of n tokens, before the chunks
         `later`; returns the chunks to run instead. The chunk's working memory
-        a token is what its peak held above the pools, the cache and
-        decoding's share; the most over chunks is kept, and the later chunks
-        are planned again with it (fewer when it is below the first chunk's
-        estimate, more when above). Then the pools are sized for the next
-        chunk, or after the last one for decoding: they grow back, and
+        a token is what its peak held above the pools, the cache and what the
+        request found resident; the most over chunks is kept, and the later
+        chunks are planned again with it (fewer when it is below the first
+        chunk's estimate, more when above). Then the pools are sized for the
+        next chunk, or after the last one for decoding: they grow back, and
         decoding reads again what the smaller pools dropped."""
         if not self.memory_bytes:
             return later
@@ -422,11 +447,14 @@ class MemoryGovernor:
         first_split = (self.auto_cache and self.pre is None and remaining > 0
                        and step >= PREFILL_MIN and n + remaining >= PREFILL_MIN)
         if n >= PREFILL_MIN or first_split:
+            # Above what the request found resident, not decoding's share F:
+            # F also holds decoding's own buffers, and a rate taken above it
+            # undercounts every longer chunk, most from a short sample.
             held = (attention.peak_memory() - cb - pool_bytes(pools)
-                    - (self.base if self.F is None else self.F))
-            # A chunk that held nothing above decoding's share says nothing
-            # of a longer one; learning 0 would size the pools as if the
-            # next chunk needed no memory.
+                    - self.base)
+            # A chunk that held nothing says nothing of a longer one;
+            # learning 0 would size the pools as if the next chunk needed no
+            # memory.
             if held > 0:
                 self.pre = max(self.pre or 0.0, held / n)
         if later:
