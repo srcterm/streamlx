@@ -38,8 +38,9 @@ working memory of its own, more the longer the chunk (DeepSeek-V4.1: 4 MiB a
 token), while the pools sit idle: its experts pass through the sweep's
 buffer. So the pools are sized for each chunk as it comes, from what earlier
 chunks held a token, and grow back for decoding, which reads again what the
-smaller pools dropped. Resizing copies the kept slots (~1 s for 16 GiB).
-Different prefill chunk boundaries can change rounding and generated text.
+smaller pools dropped. Resizing copies the kept slots (~1 s for 16 GiB) and
+does not change outputs; different prefill chunk boundaries can change
+rounding and generated text.
 
 Long prefills of models whose attention head size MLX does not fuse by
 default (256 in Qwen3.5/3.6) would build heads x queries x keys of scores per
