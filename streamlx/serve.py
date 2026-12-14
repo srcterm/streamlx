@@ -423,7 +423,10 @@ class MemoryGovernor:
         if n >= PREFILL_MIN or first_split:
             held = (attention.peak_memory() - cb - pool_bytes(pools)
                     - (self.base if self.F is None else self.F))
-            if held > 0 or not self.auto_cache:
+            # A chunk that held nothing above decoding's share says nothing
+            # of a longer one; learning 0 would size the pools as if the
+            # next chunk needed no memory.
+            if held > 0:
                 self.pre = max(self.pre or 0.0, held / n)
         if later:
             later = prefill_chunks(

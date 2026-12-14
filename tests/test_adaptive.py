@@ -121,3 +121,16 @@ class ShortPrefill(unittest.TestCase):
         plan = self.gov.plan_chunks(self.p, 1371, 1376, 0, 4096)
         self.assertEqual(self.run_first(plan), plan[1:])
         self.assertIsNone(self.gov.pre)
+
+    def test_no_zero_rate(self):
+        # A long chunk that held nothing above decoding's share must not
+        # leave a rate of 0, with either cap: the pools would then take the
+        # memory the next chunk needs.
+        for auto in (True, False):
+            with self.subTest(auto=auto):
+                self.gov.auto_cache, self.gov.pre = auto, None
+                self.run_first([300, 300], held=0)
+                self.run_first([300, 300], held=-M)
+                self.assertIsNone(self.gov.pre)
+                self.run_first([300, 300])
+                self.assertEqual(self.gov.pre, M)
