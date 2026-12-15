@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 from mlx import nn
 
+from .reader import close_rows
 from .stindex import read_config, read_weight_map
 
 _ATTN = ("self_attn", "attention", "attn")
@@ -75,6 +76,15 @@ class VlmTextModel(nn.Module):
     @property
     def layers(self):
         return self.language_model.layers
+
+    def row_tables(self) -> list:
+        """The memory-mapped lookup tables (mlx-vlm row stores) whose rows
+        the model reads from the SSD: install_rows reads them by RowReader."""
+        return []
+
+    def close(self) -> None:
+        """Close the lookup tables' row readers (idempotent)."""
+        close_rows(self.row_tables())
 
     def make_cache(self):
         return self.language_model.make_cache()

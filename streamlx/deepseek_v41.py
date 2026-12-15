@@ -7,7 +7,7 @@ Loader. mlx-vlm builds the model; `load_v41` only
     mlx-vlm's module paths,
   - hands mlx-vlm's sanitize the source layout it takes (see from_oq_export),
   - keeps the Engram tables (114 GiB) out of the parameter tree, their rows
-    read by parallel preads (_EngramRows) in place of mlx-vlm's memory maps,
+    read by RowReader's parallel preads in place of mlx-vlm's memory maps,
   - reads the token embedding row by row from the checkpoint (SSDEmbedding),
   - wraps the language model as a text model: `layers`, `make_cache`, logits.
 
@@ -33,9 +33,9 @@ layers ahead of the next):
     rest by reference (rebuilt functionally, or only appended past a published
     prefix); the layer-0 snapshot also carries the offset and Engram history,
     which is the rollback point (taken after the previous token set them);
-  - a token's Engram rows are read off the compute thread: its hash ids,
-    evaluated with layer 0's routing sync, go to reader threads at finish(0),
-    which read them with _EngramRows.
+  - a token's Engram rows are read ahead: its hash ids, evaluated with
+    layer 0's routing sync, start their reads at finish(0) (RowReader.ahead),
+    and its Engram layers look them up by those ids as numpy (no GPU sync).
 """
 from __future__ import annotations
 
@@ -43,7 +43,6 @@ import json
 import mmap
 import re
 import struct
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,11 +51,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten
 from mlx_vlm.models.cache import cache_nbytes
-from mlx_vlm.models.deepseek_v41.engram import (
-    OffloadedEngramEmbedding,
-    _engram_apply_gate,
-    _engram_gate_score,
-)
+from mlx_vlm.models.deepseek_v41.engram import OffloadedEngramEmbedding
 from mlx_vlm.models.deepseek_v41.fakequant import fake_quant_fp8_ue8m0
 from mlx_vlm.models.deepseek_v41.language import (
     DeepseekV41Block,
@@ -74,7 +69,7 @@ from .pipeline_adapters import (
     patched_attrs,
     token_ids,
 )
-from .reader import RowReader
+from .reader import install_rows, reader_of
 from .stindex import DS_PROJ as _W
 from .stindex import default_group_size, read_weight_map
 
@@ -171,13 +166,10 @@ class V41Text(VlmTextModel):
             ("hidden_size", "num_hidden_layers", "vocab_size",
              "num_experts_per_tok", "n_routed_experts"))
 
-    def close(self) -> None:
-        """Close the Engram row readers' file descriptors."""
-        for layer in self.layers:
-            emb = getattr(getattr(layer, "engram", None), "embed", None)
-            rows = getattr(emb, "_read_rows", None)
-            if isinstance(rows, _EngramRows):
-                rows.close()
+    def row_tables(self) -> list:
+        tables = (getattr(getattr(l, "engram", None), "embed", None)
+                  for l in self.layers)
+        return [t for t in tables if isinstance(t, OffloadedEngramEmbedding)]
 
 
 def load_v41(model_dir, tokenizer_config=None, model_config=None):
@@ -215,7 +207,7 @@ def load_v41(model_dir, tokenizer_config=None, model_config=None):
     lm = vlm.language_model
     # mlx-vlm also puts the whole lazy tables back into the parameter tree,
     # where evaluating the trunk would read all of them: drop them. Lookups
-    # are scattered rows: read by _EngramRows, no read-ahead on the maps
+    # are scattered rows: read by RowReader, no read-ahead on the maps
     for layer in lm.layers:
         emb = getattr(getattr(layer, "engram", None), "embed", None)
         if isinstance(emb, OffloadedEngramEmbedding):
@@ -234,82 +226,9 @@ def load_v41(model_dir, tokenizer_config=None, model_config=None):
     tok = load_tokenizer(Path(model_dir),
                          tokenizer_config_extra=tokenizer_config or {},
                          defaults=chat_formats.defaults("deepseek_v41"))
-    # last, so a failed load leaves no reader open
     text = V41Text(lm)
-    try:
-        for layer in lm.layers:
-            emb = getattr(getattr(layer, "engram", None), "embed", None)
-            if isinstance(emb, OffloadedEngramEmbedding):
-                object.__setattr__(emb, "_read_rows", _EngramRows(emb))
-    except BaseException:
-        text.close()
-        raise
+    install_rows(text.row_tables())     # last: a failed load opens none
     return text, tok
-
-
-# -- Engram rows ---------------------------------------------------------------
-class _EngramRows:
-    """OffloadedEngramEmbedding._read_rows by RowReader: a lookup's row is in
-    three tensors (128 B of 4-bit values, 16 B of scales, 16 B of biases),
-    which the memory maps fault in as three 16 KB pages, one at a time, on
-    the compute thread (a 1.5K-token prompt chunk: ~220K reads, ~20 s from
-    an external SSD; ~4 s by RowReader). The same bytes as mlx-vlm's
-    _read_rows."""
-
-    def __init__(self, emb):
-        self.names = tuple(emb._arrays)
-        self.dtypes = dict(emb._dtypes)
-        self.n = len(emb._arrays[self.names[0]])
-        self.reader = RowReader(SimpleNamespace(
-            _tensor_names=self.names, _shards=[(0, self.n, emb._arrays)]))
-
-    def raw(self, indices) -> dict:
-        """{name: rows of `indices`, shaped indices.shape + (row,)} as
-        data-only arrays (no MLX ops: safe on a reader thread)."""
-        if isinstance(indices, slice):          # to_quantized's row ranges
-            indices = np.arange(*indices.indices(self.n))
-        idx = np.asarray(indices)
-        return {name: mx.array(o.reshape(*idx.shape, o.shape[-1]))
-                for name, o in zip(self.names, self.reader(idx))}
-
-    def __call__(self, indices) -> dict:
-        return {name: a.view(self.dtypes[name], stream=mx.cpu)
-                for name, a in self.raw(indices).items()}
-
-    def close(self) -> None:
-        self.reader.close()
-
-
-def _engram_rows(emb, idx):
-    """(reader thread) OffloadedEngramEmbedding._read_rows' rows, as
-    data-only arrays: no MLX ops here."""
-    rows = emb._read_rows
-    if isinstance(rows, _EngramRows):
-        return rows.raw(idx)
-    return {name: mx.array(r[idx]) for name, r in emb._arrays.items()}
-
-
-def _engram_apply(eg, x, rows, token_mask):
-    """Engram.__call__ with its lookup's rows already read: the same ops on the
-    same values."""
-    emb = eg.embed
-    sel = {name: a.view(emb._dtypes[name], stream=mx.cpu)
-           for name, a in rows.items()}
-    if emb._quantization is None:
-        looked = sel["weight"]
-    else:
-        looked = mx.dequantize(sel["weight"], sel["scales"], sel.get("biases"),
-                               **emb._quantization, dtype=mx.bfloat16)
-    n_cols = looked.shape[-2]
-    embeddings = looked.astype(x.dtype).reshape(*looked.shape[:-2],
-                                                n_cols * eg.head_dim)
-    kv = eg.wkv(fake_quant_fp8_ue8m0(embeddings))
-    key, value = mx.split(kv, [eg.hc_mult * eg.dim], axis=-1)
-    key = key.reshape(*key.shape[:-1], eg.hc_mult, eg.dim)
-    score = _engram_gate_score(x, key, eg.q_weight, eg.k_weight,
-                               mx.array(eg.dim ** -0.5, dtype=mx.float32),
-                               eg.eps, eg.clamp_value)
-    return _engram_apply_gate(x, value, mx.sigmoid(score), token_mask)
 
 
 # -- adapter -------------------------------------------------------------------
@@ -332,19 +251,11 @@ class V41Adapter(StandardMoEAdapter):
         self.taps = frozenset(self.tap_layers)
         self.lm._ensure_engram_hash()
         self.image_token_id = self.cfg.image_token_id
-        self.engram_layers = [
-            (i, l.engram) for i, l in enumerate(self.layers)
-            if isinstance(getattr(getattr(l, "engram", None), "embed", None),
-                          OffloadedEngramEmbedding)]
-        self._eg_pool = None
-        if self.engram_layers:
-            self._eg_pool = ThreadPoolExecutor(2, thread_name_prefix="engram")
-
-    def close(self) -> None:
-        """Shut down the background engram-row executor (idempotent)."""
-        pool, self._eg_pool = self._eg_pool, None
-        if pool is not None:
-            pool.shutdown(wait=True)
+        # the Engram tables read by RowReader: (hash column, reader)
+        self.engram_rows = [
+            (l.engram.layer_hash_index, r) for l in self.layers
+            if (r := reader_of(getattr(getattr(l, "engram", None), "embed",
+                                       None)))]
 
     # -- cache handles -----------------------------------------------------
     def views(self, cache):
@@ -386,7 +297,7 @@ class V41Adapter(StandardMoEAdapter):
                             (1, 1, self.cfg.hc_mult, self.cfg.hidden_size))
         pos = SimpleNamespace(offset=offset, handoff=None, hashes=None,
                               pre_mix=make_identity_pre_mix(1, 1, self.cfg.hc_mult),
-                              taps={}, engram_rows=None,
+                              taps={}, hn=None,
                               image_mask=ids == self.image_token_id)
         return ids, h, pos
 
@@ -416,15 +327,13 @@ class V41Adapter(StandardMoEAdapter):
         if l == 0 and self.lm.engram_hash is not None:
             e.offset = pos.offset
             pos.hashes = self.lm.engram_hash(ids, pos.offset, e, token_mask=mask)
-            if self._eg_pool is not None:
+            if self.engram_rows:
                 mx.async_eval(pos.hashes)     # done by layer 0's routing sync
         if layer.engram is not None and pos.hashes is not None:
-            fut = pos.engram_rows.get(l) if pos.engram_rows else None
-            if fut is not None:
-                h = _engram_apply(layer.engram, h, fut.result(), mask)
-            else:
-                h = layer.engram(
-                    h, pos.hashes[:, :, layer.engram.layer_hash_index, :], mask)
+            # as numpy (finish(0)): the rows read ahead there, no GPU sync
+            hid = pos.hashes if pos.hn is None else pos.hn
+            h = layer.engram(h, hid[:, :, layer.engram.layer_hash_index, :],
+                             mask)
         if l in self.taps:
             # DSpark's target hidden: the hc mean entering the layer
             pos.taps[l] = mx.mean(h, axis=2)
@@ -451,12 +360,10 @@ class V41Adapter(StandardMoEAdapter):
         y = (y + blk.shared_experts(x).astype(mx.float32)).astype(x.dtype)
         h = hc_expand(y, st.h, st.post, st.comb)
         st.pos.pre_mix = st.pre
-        if l == 0 and self._eg_pool is not None and st.pos.hashes is not None:
-            hn = np.asarray(st.pos.hashes)              # evaluated: no wait
-            st.pos.engram_rows = {
-                i: self._eg_pool.submit(_engram_rows, eg.embed,
-                                        hn[:, :, eg.layer_hash_index, :])
-                for i, eg in self.engram_layers}
+        if l == 0 and self.engram_rows and st.pos.hashes is not None:
+            st.pos.hn = hn = np.asarray(st.pos.hashes)  # evaluated: no wait
+            for k, rows in self.engram_rows:
+                rows.ahead(hn[:, :, k, :])
         if l == len(self.layers) - 1:
             h = DeepseekV41Block.hc_pre(h, st.pre)      # the final collapse
         return h

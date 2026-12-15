@@ -53,7 +53,7 @@ from .pipeline_adapters import (
     patched_attrs,
     token_ids,
 )
-from .reader import RowReader
+from .reader import install_rows, reader_of
 from .stindex import read_config, read_weight_map
 
 
@@ -105,8 +105,8 @@ def _ple_ahead(layers, ids, cache) -> None:
     for i, layer in layers:
         emb = layer.ple.ple_embedding
         table = emb.ngram_embedding
-        rows = getattr(getattr(table, "table", table), "_read_rows", None)
-        if not isinstance(rows, RowReader):
+        rows = reader_of(getattr(table, "table", table))
+        if rows is None:
             continue
         rec = _RowIds()
         with patched_attrs((emb, "ngram_embedding", rec)):
@@ -129,21 +129,17 @@ class _ScaledRows:
         return self.table(row_ids).astype(mx.bfloat16) * self.scale
 
 
-def _ple_rows(lm, root: Path) -> None:
-    """The PLE stores' row reads (RowReader) and the oQ table scale."""
+def _ple_scale(lm, root: Path) -> None:
+    """The oQ table scale on the PLE stores' rows."""
     wmap = read_weight_map(root)
     for i, layer in _ple_layers(lm.model.layers):
         emb = layer.ple.ple_embedding
-        store = emb.ngram_embedding
-        if (getattr(store, "cache_rows", None) == 0
-                and getattr(store, "_interleaved", 0) is None):
-            store._read_rows = RowReader(store)
         key = (f"language_model.model.layers.{i}.ple.ple_embedding."
                "ngram_embedding.weight_scale")
         if key in wmap:
             scale = mx.load(str(root / wmap[key]))[key]
             mx.eval(scale)
-            emb.ngram_embedding = _ScaledRows(store, scale)
+            emb.ngram_embedding = _ScaledRows(emb.ngram_embedding, scale)
 
 
 class Qwen4ExpText(VlmTextModel):
@@ -156,13 +152,9 @@ class Qwen4ExpText(VlmTextModel):
              "num_experts_per_tok", "num_experts"))
         object.__setattr__(self, "_ple", _ple_layers(self.layers))
 
-    def close(self) -> None:
-        """Close file descriptors opened by any offloaded PLE row readers."""
-        for _, layer in self._ple:
-            table = layer.ple.ple_embedding.ngram_embedding
-            rows = getattr(getattr(table, "table", table), "_read_rows", None)
-            if isinstance(rows, RowReader):
-                rows.close()
+    def row_tables(self) -> list:
+        tables = (l.ple.ple_embedding.ngram_embedding for _, l in self._ple)
+        return [getattr(t, "table", t) for t in tables]
 
     @property
     def layers(self):
@@ -237,7 +229,8 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
     lm._supports_batch_invariant_decode = lambda: False
     text = Qwen4ExpText(lm)
     try:
-        _ple_rows(lm, root)
+        _ple_scale(lm, root)
+        install_rows(text.row_tables())
         tokenizer_config = tokenizer_config or {}
         tok = load_tokenizer(_tokenizer_dir(root, tokenizer_config),
                              tokenizer_config_extra=tokenizer_config,

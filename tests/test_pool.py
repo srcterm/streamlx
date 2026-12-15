@@ -830,18 +830,18 @@ class Keepalive(unittest.TestCase):
         finally:
             th.join()
 
-    def test_v41_engram_rows_same_as_memmap(self):
-        """DeepSeek-V4.1's Engram rows by RowReader: the bits mlx-vlm's
-        memory-mapped _read_rows gives, in its dtypes and shape, a row asked
-        for twice read once; row ranges; the reader thread's raw rows."""
-        import importlib.util
+    def test_row_tables_by_rowreader(self):
+        """install_rows reads both mlx-vlm row stores by RowReader: the Engram
+        store gets MLX rows with the bits, dtypes and shape its memory-mapped
+        _read_rows gives (also for a slice of rows), Qwen's store a tuple of
+        numpy rows; a store with a row cache is left alone; a row asked for
+        twice is read once; a call finds rows read ahead while AHEAD newer
+        reads stay; close_rows."""
         import tempfile
         from types import SimpleNamespace
 
-        if importlib.util.find_spec("mlx_vlm.models.deepseek_v41") is None:
-            self.skipTest("needs mlx-vlm with deepseek_v41")
         import numpy as np
-        from streamlx.deepseek_v41 import _engram_rows, _EngramRows
+        from streamlx.reader import RowReader, close_rows, install_rows, reader_of
 
         rng = np.random.default_rng(0)
         n = 64
@@ -861,43 +861,60 @@ class Keepalive(unittest.TestCase):
             arrays = {name: np.memmap(path, mode="r", dtype=dt,
                                       offset=offsets[name], shape=(n, cols))
                       for name, (dt, cols, _, _) in parts.items()}
-            emb = SimpleNamespace(
+            engram = SimpleNamespace(
                 _arrays=arrays, _dtypes={k: p[2] for k, p in parts.items()})
-            rows = _EngramRows(emb)
+            qwen, cached = (SimpleNamespace(
+                _tensor_names=list(parts), _shards=[(0, n, arrays)],
+                cache_rows=c, _interleaved=None) for c in (0, 16))
+            install_rows([engram, qwen, cached, SimpleNamespace()])
+            self.assertIsNone(reader_of(cached))
+            reader = reader_of(engram)
+            real, offs = os.preadv, []
+
+            def counted(fd, bufs, o):
+                offs.append(o)
+                return real(fd, bufs, o)
+
+            def settle():               # the reads started ahead
+                for _, _, reads in reader._ahead:
+                    for r in reads:
+                        r.result()
+                return len(offs)
+
             try:
                 idx = rng.integers(0, n, size=(1, 5, 24))
                 idx[0, 1] = idx[0, 0]           # a repeated n-gram
-                real, offs = os.preadv, []
-
-                def counted(fd, bufs, o):
-                    offs.append(o)
-                    return real(fd, bufs, o)
-
+                first = idx[0, 3]
                 with mock.patch("streamlx.reader.os.preadv",
                                 side_effect=counted):
-                    got = rows(idx)
-                self.assertEqual(len(offs), 3 * len(np.unique(idx)))
-                emb._read_rows = rows
-                raw = _engram_rows(emb, idx)
-                span = rows.raw(slice(3, 9))
+                    got = engram._read_rows(idx)
+                    self.assertEqual(len(offs), 3 * len(np.unique(idx)))
+                    part = engram._read_rows(slice(3, 9))   # to_quantized's
+                    flat = qwen._read_rows(idx[0, 2])
+                    reader.ahead(first)
+                    for k in range(RowReader.AHEAD - 1):
+                        reader.ahead([k])
+                    done = settle()
+                    again = engram._read_rows(first)
+                    self.assertEqual(len(offs), done)       # read ahead
+                    reader.ahead([n - 1])                   # `first` drops out
+                    done = settle()
+                    engram._read_rows(first)
+                    self.assertGreater(len(offs), done)
                 for name, (_, _, dtype, bits) in parts.items():
                     self.assertEqual(got[name].dtype, dtype)
                     np.testing.assert_array_equal(
                         np.array(got[name].view(bits)), arrays[name][idx])
                     np.testing.assert_array_equal(
-                        np.array(raw[name]), arrays[name][idx])
+                        np.array(again[name].view(bits)), arrays[name][first])
                     np.testing.assert_array_equal(
-                        np.array(span[name]), arrays[name][3:9])
-                # a store without the reader: the memory maps, as before
-                emb._read_rows = None
-                plain = _engram_rows(emb, idx)
-                for name in parts:
-                    np.testing.assert_array_equal(
-                        np.array(plain[name]), arrays[name][idx])
+                        np.array(part[name].view(bits)), arrays[name][3:9])
+                for rows, name in zip(flat, parts):
+                    np.testing.assert_array_equal(rows, arrays[name][idx[0, 2]])
             finally:
-                rows.close()
+                close_rows([engram, qwen, cached])
             with self.assertRaises(ValueError):
-                rows(idx)
+                engram._read_rows(idx)
         finally:
             os.unlink(path)
 
@@ -942,7 +959,7 @@ class Keepalive(unittest.TestCase):
                             side_effect=paused_preadv):
                 rows.ahead([0, 3, 7])
                 self.assertTrue(entered.wait(timeout=2.0))
-                _, outs, fut_list = rows._ahead
+                _, outs, fut_list = rows._ahead[-1]
                 closer = threading.Thread(target=rows.close)
                 closer.start()
                 time.sleep(0.02)
@@ -1010,7 +1027,7 @@ class Keepalive(unittest.TestCase):
                 with mock.patch("streamlx.reader.os.preadv",
                                 side_effect=gated_preadv):
                     rows.ahead([3])
-                    _, outs, futs = rows._ahead
+                    _, outs, futs = rows._ahead[-1]
                     go.set()
                     wait(futs)
                 rows.close()
