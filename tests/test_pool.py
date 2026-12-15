@@ -918,6 +918,70 @@ class Keepalive(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_row_reader_forgets_used_and_failed_read_aheads(self):
+        """A call a read-ahead serves forgets the read-aheads started before
+        it (a prompt chunk's rows are not kept for AHEAD more calls) and keeps
+        the later ones; a read-ahead whose reads failed is forgotten, so that
+        the next call reads again."""
+        import tempfile
+        from types import SimpleNamespace
+
+        import numpy as np
+        from streamlx.reader import RowReader
+
+        n, cols = 32, 4
+        table = np.arange(n * cols, dtype=np.uint32).reshape(n, cols)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(table.tobytes())
+            path = f.name
+        try:
+            arr = np.memmap(path, mode="r", dtype=np.uint32, shape=(n, cols))
+            rows = RowReader(SimpleNamespace(
+                _tensor_names=["weight"], _shards=[(0, n, {"weight": arr})]))
+            real, calls = os.preadv, []
+
+            def counted(fd, bufs, o):
+                calls.append(o)
+                return real(fd, bufs, o)
+
+            def held():                 # the read-aheads kept, read through
+                for _, _, reads in rows._ahead:
+                    for r in reads:
+                        r.result()
+                return [have.tolist() for have, _, _ in rows._ahead]
+
+            try:
+                with mock.patch("streamlx.reader.os.preadv",
+                                side_effect=counted):
+                    rows.ahead([2, 1])
+                    rows.ahead([3])
+                    rows.ahead([4])
+                    self.assertEqual(held(), [[1, 2], [3], [4]])
+                    rows([2, 1])        # the first: none started before it
+                    self.assertEqual(held(), [[1, 2], [3], [4]])
+                    done = len(calls)
+                    got = rows([4])     # forgets [1, 2] and [3]
+                    self.assertEqual(held(), [[4]])
+                    self.assertEqual(len(calls), done)
+                    np.testing.assert_array_equal(got[0], table[[4]])
+                    rows([3])           # read again
+                    self.assertEqual(len(calls), done + 1)
+
+                def fail(fd, bufs, o):
+                    raise OSError(errno.EIO, "injected")
+
+                with mock.patch("streamlx.reader.os.preadv", side_effect=fail):
+                    rows.ahead([9, 7])
+                    with self.assertRaises(OSError):
+                        rows([9])
+                self.assertEqual(held(), [[4]])
+                got = rows([9, 7])      # reads again, now without the error
+                np.testing.assert_array_equal(got[0], table[[9, 7]])
+            finally:
+                rows.close()
+        finally:
+            os.unlink(path)
+
     def test_qwen_ple_close_drains_inflight_reads(self):
         import importlib.util
         import os

@@ -334,8 +334,10 @@ class RowReader:
     once a call. A call returns a tuple of numpy rows (Qwen's store), or with
     `views` ({name: MLX dtype}) {name: MLX rows shaped like the ids} (the
     Engram store). ahead() starts the reads of rows a later call asks for, off
-    the compute thread; the last AHEAD of them stay (a pipelined step's
-    tokens start theirs one by one; a Qwen prompt chunk's: ~7 MB)."""
+    the compute thread; up to AHEAD of them stay (a pipelined step's tokens
+    start theirs one by one). A call they serve forgets the ones started
+    before it (earlier calls', a Qwen prompt chunk's ~7 MB), and one whose
+    reads failed, so that a later call reads again."""
 
     _ex = None
     AHEAD = 8
@@ -436,6 +438,17 @@ class RowReader:
                 f.add_done_callback(self._forget)
         return outs, futs
 
+    def _drop_ahead(self, e, before: bool) -> None:
+        """Drop read-ahead `e`, or (before) the ones started before it; gone
+        already (closed, AHEAD newer ones) is fine."""
+        with self._lock:
+            i = next((i for i, x in enumerate(self._ahead) if x is e), None)
+            if i is not None and before:
+                for _ in range(i):
+                    self._ahead.popleft()
+            elif i is not None:
+                del self._ahead[i]
+
     def ahead(self, row_ids) -> None:
         ids = np.unique(np.asarray(row_ids, dtype=np.int64).reshape(-1))
         outs, reads = self._start(ids)
@@ -452,19 +465,28 @@ class RowReader:
             row_ids = np.arange(*row_ids.indices(self.rows))
         shape = np.shape(row_ids)
         ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
-        for have, outs, reads in reversed(entries):     # the newest first
+        for e in reversed(entries):                     # the newest first
+            have, outs, reads = e
             if ids.size and have.size:
                 at = np.minimum(np.searchsorted(have, ids), have.size - 1)
                 if (have[at] == ids).all():
                     break
         else:
+            e = None
             # a row asked for twice (a repeated n-gram) is read once: these
             # reads skip the page cache, which the memory maps' second fault
             # would hit
             have, at = np.unique(ids, return_inverse=True)
             outs, reads = self._start(have)
-        for f in reads:
-            f.result()
+        try:
+            for f in reads:
+                f.result()
+        except BaseException:
+            if e is not None:
+                self._drop_ahead(e, before=False)
+            raise
+        if e is not None:
+            self._drop_ahead(e, before=True)
         rows = tuple(o[at] for o in outs)
         if self.views is None:
             return rows
