@@ -319,3 +319,140 @@ class ExpertReader:
         for fd in self._fds.values():
             os.close(fd)
         self._fds.clear()
+
+
+class RowReader:
+    """Row reads of a lookup table kept as several tensors (an mlx-vlm row
+    store's `_shards` [(first row, end, {name: memmap})] and `_tensor_names`)
+    as one pread per row and tensor, of exactly its bytes, on a thread pool.
+    Qwen3.8's and Qwen4's n-gram tables (a row: 80 B of Q4 weight, 10 B of
+    scales, 10 B of biases) and DeepSeek-V4.1's Engram tables (128 + 16 + 16
+    B) keep a row in three tensors, so their memory maps fault three 16 KB
+    pages a row, one at a time; the same bytes, read in parallel, each row
+    once a call. ahead() starts the reads of rows a later call asks for, off
+    the compute thread."""
+
+    _ex = None
+
+    def __init__(self, store, workers: int = 32):
+        self._ahead = None      # (sorted row ids, their rows, the reads)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._inflight: set = set()
+        if RowReader._ex is None:
+            RowReader._ex = ThreadPoolExecutor(max_workers=workers,
+                                               thread_name_prefix="rows")
+        self.workers = workers
+        fds, self.starts, self.parts = {}, [], []
+        try:
+            for start, _end, arrays in store._shards:
+                parts = []
+                for name in store._tensor_names:
+                    a = arrays[name]
+                    fd = fds.get(a.filename)
+                    if fd is None:
+                        fd = fds[a.filename] = open_nocache(a.filename)
+                    parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
+                                  a.dtype))
+                self.starts.append(start)
+                self.parts.append(parts)
+        except BaseException:
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        self.starts = np.array(self.starts)
+        self.cols = [arrays[name].shape[1] for name in store._tensor_names]
+        self._fds = list(fds.values())
+
+    def _forget(self, fut) -> None:
+        with self._lock:
+            self._inflight.discard(fut)
+
+    def close(self) -> None:
+        """Stop accepting work, drain all outstanding reads, then close the
+        shard file descriptors opened by this reader."""
+        with self._lock:
+            self._closed = True
+            self._ahead = None
+            pending = list(self._inflight)
+            fds, self._fds = self._fds, []
+        if pending:
+            _all_done(pending)
+            # wait() returns before the futures' done-callbacks (_forget) have
+            # run: drop them here, so a closed reader holds no read
+            with self._lock:
+                self._inflight.difference_update(pending)
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _start(self, ids):
+        """(rows, reads): the arrays the rows of `ids` are being read into."""
+        shard = np.searchsorted(self.starts, ids, side="right") - 1
+        local = (ids - self.starts[shard]).tolist()
+        shard = shard.tolist()
+        outs = [np.empty((ids.size, c), p[3])
+                for c, p in zip(self.cols, self.parts[0])]
+
+        def read(lo, hi):
+            for i in range(lo, hi):
+                for out, (fd, off, n, _dt) in zip(outs, self.parts[shard[i]]):
+                    view = memoryview(out[i]).cast("B")
+                    base = off + local[i] * n
+                    pos = 0
+                    while pos < n:
+                        got = os.preadv(fd, [view[pos:]], base + pos)
+                        if got <= 0:
+                            raise OSError(f"short row read {pos}/{n}")
+                        pos += got
+
+        step = max(1, -(-ids.size // (4 * self.workers)))
+        futs = []
+        try:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("I/O operation on closed row reader")
+                try:
+                    for lo in range(0, ids.size, step):
+                        futs.append(self._ex.submit(
+                            read, lo, min(ids.size, lo + step)))
+                finally:
+                    self._inflight.update(futs)
+        finally:
+            for f in futs:
+                f.add_done_callback(self._forget)
+        return outs, futs
+
+    def ahead(self, row_ids) -> None:
+        ids = np.unique(np.asarray(row_ids, dtype=np.int64).reshape(-1))
+        outs, reads = self._start(ids)
+        with self._lock:
+            if not self._closed:
+                self._ahead = (ids, outs, reads)
+
+    def __call__(self, row_ids):
+        with self._lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed row reader")
+            ahead = self._ahead
+        ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
+        at = None
+        if ahead is not None and ids.size and ahead[0].size:
+            have, outs, reads = ahead
+            at = np.minimum(np.searchsorted(have, ids), have.size - 1)
+            if not (have[at] == ids).all():
+                at = None
+        if at is None:
+            # a row asked for twice (a repeated n-gram) is read once: these
+            # reads skip the page cache, which the memory maps' second fault
+            # would hit
+            have, at = np.unique(ids, return_inverse=True)
+            outs, reads = self._start(have)
+        for f in reads:
+            f.result()
+        return tuple(o[at] for o in outs)

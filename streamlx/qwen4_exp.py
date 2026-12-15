@@ -29,10 +29,7 @@ finish() runs the MoE and the inject, both with the block's own modules.
 from __future__ import annotations
 
 import json
-import os
 import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,7 +53,7 @@ from .pipeline_adapters import (
     patched_attrs,
     token_ids,
 )
-from .reader import open_nocache
+from .reader import RowReader
 from .stindex import read_config, read_weight_map
 
 
@@ -69,136 +66,6 @@ def _route(blk, x):
     if blk.norm_topk_prob:
         scores = scores / scores.sum(axis=-1, keepdims=True)
     return inds, scores
-
-
-class _PreadRows:
-    """A PLE store's row reads (its _read_rows, no row cache) as one pread per
-    row and tensor, of exactly its bytes, on a thread pool. A row is 160
-    values at Q4: 80 B of weight, 10 B of scales and 10 B of biases in three
-    tensors, so the store's memmap faults three 16 KB pages a row, one at a
-    time (16 rows a token); the same bytes, read in parallel. ahead() starts
-    the reads of rows a later call asks for, off the compute thread."""
-
-    _ex = None
-
-    def __init__(self, store, workers: int = 32):
-        self._ahead = None      # (sorted row ids, their rows, the reads)
-        self._lock = threading.Lock()
-        self._closed = False
-        self._inflight: set = set()
-        if _PreadRows._ex is None:
-            _PreadRows._ex = ThreadPoolExecutor(max_workers=workers,
-                                                thread_name_prefix="ple-rows")
-        self.workers = workers
-        fds, self.starts, self.parts = {}, [], []
-        try:
-            for start, _end, arrays in store._shards:
-                parts = []
-                for name in store._tensor_names:
-                    a = arrays[name]
-                    fd = fds.get(a.filename)
-                    if fd is None:
-                        fd = fds[a.filename] = open_nocache(a.filename)
-                    parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
-                                  a.dtype))
-                self.starts.append(start)
-                self.parts.append(parts)
-        except BaseException:
-            for fd in fds.values():
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            raise
-        self.starts = np.array(self.starts)
-        self.cols = [arrays[name].shape[1] for name in store._tensor_names]
-        self._fds = list(fds.values())
-
-    def _forget(self, fut) -> None:
-        with self._lock:
-            self._inflight.discard(fut)
-
-    def close(self) -> None:
-        """Stop accepting work, drain all outstanding reads, then close the
-        shard file descriptors opened by this reader."""
-        with self._lock:
-            self._closed = True
-            self._ahead = None
-            pending = list(self._inflight)
-            fds, self._fds = self._fds, []
-        if pending:
-            wait(pending)
-            # wait() returns before the futures' done-callbacks (_forget) have
-            # run: drop them here, so a closed reader holds no read
-            with self._lock:
-                self._inflight.difference_update(pending)
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def _start(self, ids):
-        """(rows, reads): the arrays the rows of `ids` are being read into."""
-        shard = np.searchsorted(self.starts, ids, side="right") - 1
-        local = (ids - self.starts[shard]).tolist()
-        shard = shard.tolist()
-        outs = [np.empty((ids.size, c), p[3])
-                for c, p in zip(self.cols, self.parts[0])]
-
-        def read(lo, hi):
-            for i in range(lo, hi):
-                for out, (fd, off, n, _dt) in zip(outs, self.parts[shard[i]]):
-                    view = memoryview(out[i]).cast("B")
-                    base = off + local[i] * n
-                    pos = 0
-                    while pos < n:
-                        got = os.preadv(fd, [view[pos:]], base + pos)
-                        if got <= 0:
-                            raise OSError(f"short PLE read {pos}/{n}")
-                        pos += got
-
-        step = max(1, -(-ids.size // (4 * self.workers)))
-        futs = []
-        try:
-            with self._lock:
-                if self._closed:
-                    raise ValueError("I/O operation on closed PLE reader")
-                try:
-                    for lo in range(0, ids.size, step):
-                        futs.append(self._ex.submit(
-                            read, lo, min(ids.size, lo + step)))
-                finally:
-                    self._inflight.update(futs)
-        finally:
-            for f in futs:
-                f.add_done_callback(self._forget)
-        return outs, futs
-
-    def ahead(self, row_ids) -> None:
-        ids = np.unique(np.asarray(row_ids, dtype=np.int64).reshape(-1))
-        outs, reads = self._start(ids)
-        with self._lock:
-            if not self._closed:
-                self._ahead = (ids, outs, reads)
-
-    def __call__(self, row_ids):
-        with self._lock:
-            if self._closed:
-                raise ValueError("I/O operation on closed PLE reader")
-            ahead = self._ahead
-        ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
-        at = None
-        if ahead is not None and ids.size and ahead[0].size:
-            have, outs, reads = ahead
-            at = np.minimum(np.searchsorted(have, ids), have.size - 1)
-            if not (have[at] == ids).all():
-                at = None
-        if at is None:
-            outs, reads = self._start(ids)
-        for f in reads:
-            f.result()
-        return tuple(outs) if at is None else tuple(o[at] for o in outs)
 
 
 class _Context:
@@ -239,7 +106,7 @@ def _ple_ahead(layers, ids, cache) -> None:
         emb = layer.ple.ple_embedding
         table = emb.ngram_embedding
         rows = getattr(getattr(table, "table", table), "_read_rows", None)
-        if not isinstance(rows, _PreadRows):
+        if not isinstance(rows, RowReader):
             continue
         rec = _RowIds()
         with patched_attrs((emb, "ngram_embedding", rec)):
@@ -263,14 +130,14 @@ class _ScaledRows:
 
 
 def _ple_rows(lm, root: Path) -> None:
-    """The PLE stores' row reads (_PreadRows) and the oQ table scale."""
+    """The PLE stores' row reads (RowReader) and the oQ table scale."""
     wmap = read_weight_map(root)
     for i, layer in _ple_layers(lm.model.layers):
         emb = layer.ple.ple_embedding
         store = emb.ngram_embedding
         if (getattr(store, "cache_rows", None) == 0
                 and getattr(store, "_interleaved", 0) is None):
-            store._read_rows = _PreadRows(store)
+            store._read_rows = RowReader(store)
         key = (f"language_model.model.layers.{i}.ple.ple_embedding."
                "ngram_embedding.weight_scale")
         if key in wmap:
@@ -294,7 +161,7 @@ class Qwen4ExpText(VlmTextModel):
         for _, layer in self._ple:
             table = layer.ple.ple_embedding.ngram_embedding
             rows = getattr(getattr(table, "table", table), "_read_rows", None)
-            if isinstance(rows, _PreadRows):
+            if isinstance(rows, RowReader):
                 rows.close()
 
     @property
