@@ -48,9 +48,11 @@ A model larger than RAM is bound by the drive: more memory or a faster SSD means
 | `--budget-gib` | what the memory limit leaves | the most RAM the expert pools take |
 | `--draft-head`, `--draft-k` | the checkpoint's own head | pipelined decoding and its tokens in flight; `none` decodes plainly, without lookup drafts too |
 | `--kv-cache-dir`, `--kv-cache-gib` | `~/.cache/streamlx/kv`, half of the free space and what the caches hold, up to 32 | prompt caches on the SSD and their disk limit, all models together |
-| `--mlx-cache-gib` | 2 | cap for MLX's freed-buffer cache |
+| `--mlx-cache-gib` | 2 | GiB for MLX's freed buffers, or `auto` to size the cache per request |
 | `--prefill-step-size` | 4096 | prefill chunk; larger chunks read fewer bytes per prompt |
 | `--tokenizer-config`, `--trust-remote-code` | | passed to the tokenizer |
+
+`--mlx-cache-gib auto` lowers MLX's buffer cache for a request when that saves a whole prefill pass of expert reads from the drive: of 2, 1.5, 1 and 0.5 GiB it takes the largest that gives the fewest chunks for the uncached history. It keeps 2 GiB otherwise, unless 2 GiB would not fit under `--memory-gib`, and always with `--memory-gib 0`. A long new prompt or tool output then reads the experts fewer times (DeepSeek-V4.1 on a 32 GB Mac: 1,850 new tokens in one pass instead of two, the first token after 130 s instead of 190). Different chunk boundaries round differently, so such a request can get different text, even with greedy decoding.
 
 `STREAMLX_EVICT=lru` evicts the least recently used expert, `rank` ranks every layer (default `auto`); `STREAMLX_LOOKUP=0` turns off lookup drafts; `STREAMLX_KEEPALIVE=0` turns off the small GPU jobs that keep the GPU at speed while a decode waits on reads.
 

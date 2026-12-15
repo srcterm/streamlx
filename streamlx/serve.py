@@ -4,7 +4,7 @@ Wraps stock `mlx_lm.server` (all its flags pass through) but loads the model
 with streamlx: trunk resident, experts streamed from SSD on demand.
 
   streamlx serve <local-model-dir> [--port 8080] \
-      [--memory-gib N] [--budget-gib N] [--mlx-cache-gib N] \
+      [--memory-gib N] [--budget-gib N] [--mlx-cache-gib N|auto] \
       [--kv-cache-dir DIR [--kv-cache-gib N]] \
       [--draft-head DIR|none [--draft-k K]] \
       [--trust-remote-code] [--tokenizer-config key=json ...]
@@ -21,8 +21,12 @@ per-step expert working set and collapses cache hit rates.
 
 MLX's default buffer-cache limit is ~95% of RAM, so freed buffers are
 hoarded forever; with most of that wired for Metal, a long agent session
-runs the machine out of unpageable memory. It gets a hard cap here:
---mlx-cache-gib (default 2).
+runs the machine out of unpageable memory. --mlx-cache-gib caps the cache
+at 2 GiB by default. With auto, the governor lowers that cap only
+when it can plan fewer history chunks that read fewer expert bytes, or
+when 2 GiB would leave the pools under their floor. It chooses the largest
+cap that achieves the fewest chunks (0.5 to 2 GiB in half-GiB steps) at
+the start of each request. Without a memory limit it stays at 2 GiB.
 
 --memory-gib (default: 95% of the GPU working set the system recommends; 0:
 no limit) keeps MLX's memory (active + buffer cache) under a limit by
@@ -35,8 +39,9 @@ working memory of its own, more the longer the chunk (DeepSeek-V4.1: 4 MiB a
 token), while the pools sit idle: its experts pass through the sweep's
 buffer. So the pools are sized for each chunk as it comes, from what earlier
 chunks held a token, and grow back for decoding, which reads again what the
-smaller pools dropped. Resizing copies the kept slots (~1 s for 16 GiB);
-outputs don't change.
+smaller pools dropped. Resizing copies the kept slots (~1 s for 16 GiB) and
+does not change outputs; different prefill chunk boundaries can change
+rounding and generated text.
 
 Long prefills of models whose attention head size MLX does not fuse by
 default (256 in Qwen3.5/3.6) would build heads x queries x keys of scores per
@@ -102,6 +107,7 @@ import argparse
 import collections
 import itertools
 import json
+import math
 import os
 import shutil
 import sys
@@ -181,6 +187,8 @@ def _reasoning_back(fn):
 srv.process_message_content = _reasoning_back(srv.process_message_content)
 
 
+_CACHE_MAX = 2 * 2**30    # default freed-buffer allowance, also the auto ceiling
+_CACHE_STEP = 2**29       # half-GiB steps for the automatic cap
 _MARGIN = 2**28   # --memory-gib keeps this much of its limit free,
 _HYST = 2**28     # shrinks the pools when they pass it by this much
 _GROW = 2**30     # and grows them back when this much is free
@@ -221,12 +229,14 @@ class MemoryGovernor:
 
     def __init__(self, *, memory_bytes: int = 0,
                  budget_bytes: int | None = None,
-                 mlx_cache_bytes: int = 2 * 2**30,
+                 mlx_cache_bytes: int | None = _CACHE_MAX,
                  margin: int = _MARGIN, hyst: int = _HYST, grow: int = _GROW):
         self.memory_bytes = memory_bytes
         self.budget_bytes = budget_bytes
-        # the buffer cache a peak can hold
-        self.mlx_cache_bytes = mlx_cache_bytes
+        # Load under the usual cap. Auto sizing needs the resident model.
+        self.auto_cache = mlx_cache_bytes is None
+        self.mlx_cache_bytes = (_CACHE_MAX if mlx_cache_bytes is None
+                                else mlx_cache_bytes)
         self.margin = margin
         self.hyst = hyst
         self.grow = grow
@@ -280,6 +290,63 @@ class MemoryGovernor:
                   f"{got / 2**30:.1f} GiB ({why}; "
                   f"{time.perf_counter() - t0:.1f}s)", file=sys.stderr)
 
+    def _available(self, cb: int, tokens: int) -> float:
+        """Space for expert pools, prefill work and reusable MLX buffers."""
+        return (self.memory_bytes - self.margin - self.rest - cb
+                - (self.slope or 0) * tokens)
+
+    def _chunk_limit(self, room: float) -> int:
+        return max(PREFILL_MIN, int(room / (self.pre or PREFILL_TOKEN_BYTES)))
+
+    def _cache_target(self, pools: dict, cb: int, tokens: int, cut: int,
+                      step: int) -> int:
+        """The buffer allowance for a request: of the caps that leave the
+        pools their floor beside the first history chunk (so the projected
+        peak fits the limit; the smallest cap when none does), the largest
+        with the fewest chunks, unless those chunks would not read fewer
+        expert bytes than the largest such cap's (pools that hold every
+        expert through more, shorter chunks read none)."""
+        if not pools:
+            return _CACHE_MAX
+        avail = self._available(cb, tokens)
+        floor = pool_floor(pools)
+        rate = self.pre or PREFILL_TOKEN_BYTES
+        every = sum(p.n_experts * p.expert_bytes for p in pools.values())
+        most = every if self.budget_bytes is None else min(every,
+                                                           self.budget_bytes)
+
+        def plan(cap):
+            sizes = (prefill_chunks(cut, step,
+                                    self._chunk_limit(avail - floor - cap))
+                     if cut > 0 else [])
+            first = sizes[0] if sizes else 0
+            # the pools beside the first chunk (pools_for); each chunk reads
+            # the experts they do not hold
+            pooled = avail - cap - (rate * first if first >= PREFILL_MIN
+                                    else 0)
+            reads = len(sizes) * max(0.0, every - min(pooled, most))
+            return len(sizes), pooled >= floor, reads
+
+        # Descending so a tie keeps the larger cache. Only the chosen cap
+        # reaches MLX, and it remains fixed through the rest of the request.
+        plans = {cap: plan(cap) for cap in range(_CACHE_MAX, 0, -_CACHE_STEP)}
+        fits = [cap for cap, (_, ok, _) in plans.items() if ok]
+        if not fits:
+            return _CACHE_STEP
+        best = min(fits, key=lambda cap: plans[cap][0])
+        return best if plans[best][2] < plans[fits[0]][2] else fits[0]
+
+    def _set_cache(self, target: int) -> None:
+        if target == self.mlx_cache_bytes:
+            return
+        mx.set_cache_limit(target)
+        if target < self.mlx_cache_bytes:
+            # Release buffers retained under the old cap before growing pools.
+            mx.clear_cache()
+        self.mlx_cache_bytes = target
+        print(f"[streamlx] memory: MLX buffer cache {target / 2**30:.1f} GiB"
+              " (auto)", file=sys.stderr)
+
     def pools_for(self, cb: int, tokens: int, chunk: int = 0) -> float:
         """The pool bytes that keep a peak under --memory-gib: with a cache of
         cb bytes, `tokens` more to come and, for chunk >= PREFILL_MIN, a prompt
@@ -287,8 +354,7 @@ class MemoryGovernor:
         pre = 0.0
         if chunk >= PREFILL_MIN:
             pre = (PREFILL_TOKEN_BYTES if self.pre is None else self.pre) * chunk
-        return (self.memory_bytes - self.margin - self.mlx_cache_bytes
-                - self.rest - cb - (self.slope or 0) * tokens - pre)
+        return self._available(cb, tokens) - self.mlx_cache_bytes - pre
 
     def most_tokens(self, pools: dict, cb: int, tokens: int) -> int:
         """The longest prompt chunk whose working memory fits what
@@ -296,7 +362,7 @@ class MemoryGovernor:
         the pools at their smallest (DeepSeek-V4.1 on a 32 GB Mac: ~1.9K
         tokens)."""
         room = self.pools_for(cb, tokens) - pool_floor(pools)
-        return max(PREFILL_MIN, int(room / (self.pre or PREFILL_TOKEN_BYTES)))
+        return self._chunk_limit(room)
 
     def plan_chunks(self, pools: dict, cut: int, total_tokens: int,
                     cb: int, step: int) -> list[int]:
@@ -349,6 +415,9 @@ class MemoryGovernor:
         self.rest = self.F if self.F is not None else self.base + 2 * 2**30
         self.gb0, self.peak_rest = _grown_bytes(cache), 0.0
         self.to_come = max(0, kwargs.get("max_tokens", 256))
+        if self.auto_cache:
+            self._set_cache(self._cache_target(
+                pools, cb, n_prompt + self.to_come, cut, step))
         sizes = self.plan = self.plan_chunks(pools, cut, n_prompt, cb, step)
         chunk = sizes[0] if sizes else 0
         self.fit_pools(pools,
@@ -361,23 +430,36 @@ class MemoryGovernor:
                  later: list[int], left: int, step: int) -> list[int]:
         """--memory-gib after a prefill chunk of n tokens, before the chunks
         `later`; returns the chunks to run instead. The chunk's working memory
-        a token is what its peak held above the pools, the cache and
-        decoding's share; the most over chunks is kept, and the later chunks
-        are planned again with it (fewer when it is below the first chunk's
-        estimate, more when above). Then the pools are sized for the next
-        chunk, or after the last one for decoding: they grow back, and
+        a token is what its peak held above the pools, the cache and what the
+        request found resident; the most over chunks is kept, and the later
+        chunks are planned again with it (fewer when it is below the first
+        chunk's estimate, more when above). Then the pools are sized for the
+        next chunk, or after the last one for decoding: they grow back, and
         decoding reads again what the smaller pools dropped."""
         if not self.memory_bytes:
             return later
         cb = _cache_bytes(cache)
         self.measure_slope(_grown_bytes(cache), done)
-        if n >= PREFILL_MIN:
+        # Even splitting can turn a 256-token ceiling into six 229-token
+        # chunks. Learn from the first split too, or every chunk will use
+        # the cold estimate. Ignore short tools and explicit tiny steps.
+        remaining = sum(later)
+        first_split = (self.auto_cache and self.pre is None and remaining > 0
+                       and step >= PREFILL_MIN and n + remaining >= PREFILL_MIN)
+        if n >= PREFILL_MIN or first_split:
+            # Above what the request found resident, not decoding's share F:
+            # F also holds decoding's own buffers, and a rate taken above it
+            # undercounts every longer chunk, most from a short sample.
             held = (attention.peak_memory() - cb - pool_bytes(pools)
-                    - (self.base if self.F is None else self.F))
-            self.pre = max(self.pre or 0.0, held / n)
+                    - self.base)
+            # A chunk that held nothing says nothing of a longer one;
+            # learning 0 would size the pools as if the next chunk needed no
+            # memory.
+            if held > 0:
+                self.pre = max(self.pre or 0.0, held / n)
         if later:
             later = prefill_chunks(
-                sum(later), step,
+                remaining, step,
                 self.most_tokens(pools, cb, left + self.to_come))
         nxt = later[0] if later else 0
         self.fit_pools(pools, self.pools_for(cb, left + self.to_come, nxt),
@@ -756,7 +838,20 @@ def _kv_budget(kv_dir: str) -> int:
     return int(min(32 * 2**30, room / 2))
 
 
+def _mlx_cache_bytes(value: str) -> int | None:
+    if value == "auto":
+        return None
+    try:
+        size = float(value) * 2**30
+        if size >= 0 and math.isfinite(size):
+            return int(size)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected auto or a nonnegative GiB limit")
+
+
 def main() -> None:
+    global _GOV
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--budget-gib", type=float, default=None,
                     help="most RAM the expert pools take (default: what "
@@ -766,9 +861,11 @@ def main() -> None:
                     metavar="KEY=JSON",
                     help="extra tokenizer kwarg, repeatable "
                          "(e.g. fix_mistral_regex=true)")
-    ap.add_argument("--mlx-cache-gib", type=float, default=2.0,
-                    help="cap for MLX's freed-buffer cache (default 2; "
-                         "MLX's own default hoards ~95%% of RAM)")
+    ap.add_argument("--mlx-cache-gib", type=_mlx_cache_bytes, default=_CACHE_MAX,
+                    metavar="N|auto", dest="mlx_cache_bytes",
+                    help="GiB for MLX's freed buffers (default 2). With auto, "
+                         "lower the cap to as little as 0.5 GiB when this "
+                         "reduces the planned prefill chunk count.")
     ap.add_argument("--kv-cache-dir", default="~/.cache/streamlx/kv",
                     help="prompt caches on SSD in this directory (default "
                          "~/.cache/streamlx/kv)")
@@ -809,18 +906,19 @@ def main() -> None:
             _checkpoint_loader(model)
         except ImportError as e:
             raise SystemExit(f"streamlx serve: {e}") from None
-    if ours.budget_gib is not None:
-        _GOV.budget_bytes = int(ours.budget_gib * 2**30)
+    _GOV = MemoryGovernor(
+        memory_bytes=(memory_limit() if ours.memory_gib is None
+                      else int(ours.memory_gib * 2**30)),
+        budget_bytes=(None if ours.budget_gib is None
+                      else int(ours.budget_gib * 2**30)),
+        mlx_cache_bytes=ours.mlx_cache_bytes)
     _CFG["trust"] = ours.trust_remote_code
     _CFG["draft_head"], _CFG["draft_k"] = ours.draft_head, ours.draft_k
     try:
         ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (ValueError, OSError):
         ram = 0
-    _GOV.mlx_cache_bytes = int(ours.mlx_cache_gib * 2**30)
     mx.set_cache_limit(_GOV.mlx_cache_bytes)
-    _GOV.memory_bytes = (memory_limit() if ours.memory_gib is None
-                         else int(ours.memory_gib * 2**30))
     attention.install()
     kv_dir = os.path.expanduser(ours.kv_cache_dir)
     os.makedirs(kv_dir, exist_ok=True)
@@ -836,7 +934,8 @@ def main() -> None:
     lim = _GOV.memory_bytes
     print(f"[streamlx] ram guard: {ram / 2**30:.0f} GiB RAM, "
           + (f"MLX memory <= {lim / 2**30:.1f} GiB, " if lim else "")
-          + f"{where}, mlx buffer-cache cap {ours.mlx_cache_gib:.1f} GiB",
+          + f"{where}, mlx buffer-cache cap {_GOV.mlx_cache_bytes / 2**30:.1f} GiB"
+          + (" (auto)" if _GOV.auto_cache and lim else ""),
           file=sys.stderr)
     for pair in ours.tokenizer_config:
         key, sep, val = pair.partition("=")
