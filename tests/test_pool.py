@@ -830,6 +830,158 @@ class Keepalive(unittest.TestCase):
         finally:
             th.join()
 
+    def test_row_tables_by_rowreader(self):
+        """install_rows reads both mlx-vlm row stores by RowReader: the Engram
+        store gets MLX rows with the bits, dtypes and shape its memory-mapped
+        _read_rows gives (also for a slice of rows), Qwen's store a tuple of
+        numpy rows; a store with a row cache is left alone; a row asked for
+        twice is read once; a call finds rows read ahead while AHEAD newer
+        reads stay; close_rows."""
+        import tempfile
+        from types import SimpleNamespace
+
+        import numpy as np
+        from streamlx.reader import RowReader, close_rows, install_rows, reader_of
+
+        rng = np.random.default_rng(0)
+        n = 64
+        # three tensors of one shard after a header, as in an oQ export
+        parts = {"weight": (np.uint32, 32, mx.uint32, mx.uint32),
+                 "scales": (np.uint16, 8, mx.bfloat16, mx.uint16),
+                 "biases": (np.uint16, 8, mx.bfloat16, mx.uint16)}
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(b"\0" * 24)
+            offsets, off = {}, 24
+            for name, (dt, cols, _, _) in parts.items():
+                a = rng.integers(0, 2 ** 16, size=(n, cols)).astype(dt)
+                f.write(a.tobytes())
+                offsets[name], off = off, off + a.nbytes
+            path = f.name
+        try:
+            arrays = {name: np.memmap(path, mode="r", dtype=dt,
+                                      offset=offsets[name], shape=(n, cols))
+                      for name, (dt, cols, _, _) in parts.items()}
+            engram = SimpleNamespace(
+                _arrays=arrays, _dtypes={k: p[2] for k, p in parts.items()})
+            qwen, cached = (SimpleNamespace(
+                _tensor_names=list(parts), _shards=[(0, n, arrays)],
+                cache_rows=c, _interleaved=None) for c in (0, 16))
+            install_rows([engram, qwen, cached, SimpleNamespace()])
+            self.assertIsNone(reader_of(cached))
+            reader = reader_of(engram)
+            real, offs = os.preadv, []
+
+            def counted(fd, bufs, o):
+                offs.append(o)
+                return real(fd, bufs, o)
+
+            def settle():               # the reads started ahead
+                for _, _, reads in reader._ahead:
+                    for r in reads:
+                        r.result()
+                return len(offs)
+
+            try:
+                idx = rng.integers(0, n, size=(1, 5, 24))
+                idx[0, 1] = idx[0, 0]           # a repeated n-gram
+                first = idx[0, 3]
+                with mock.patch("streamlx.reader.os.preadv",
+                                side_effect=counted):
+                    got = engram._read_rows(idx)
+                    self.assertEqual(len(offs), 3 * len(np.unique(idx)))
+                    part = engram._read_rows(slice(3, 9))   # to_quantized's
+                    flat = qwen._read_rows(idx[0, 2])
+                    reader.ahead(first)
+                    for k in range(RowReader.AHEAD - 1):
+                        reader.ahead([k])
+                    done = settle()
+                    again = engram._read_rows(first)
+                    self.assertEqual(len(offs), done)       # read ahead
+                    reader.ahead([n - 1])                   # `first` drops out
+                    done = settle()
+                    engram._read_rows(first)
+                    self.assertGreater(len(offs), done)
+                for name, (_, _, dtype, bits) in parts.items():
+                    self.assertEqual(got[name].dtype, dtype)
+                    np.testing.assert_array_equal(
+                        np.array(got[name].view(bits)), arrays[name][idx])
+                    np.testing.assert_array_equal(
+                        np.array(again[name].view(bits)), arrays[name][first])
+                    np.testing.assert_array_equal(
+                        np.array(part[name].view(bits)), arrays[name][3:9])
+                for rows, name in zip(flat, parts):
+                    np.testing.assert_array_equal(rows, arrays[name][idx[0, 2]])
+            finally:
+                close_rows([engram, qwen, cached])
+            with self.assertRaises(ValueError):
+                engram._read_rows(idx)
+        finally:
+            os.unlink(path)
+
+    def test_row_reader_forgets_used_and_failed_read_aheads(self):
+        """A call a read-ahead serves forgets the read-aheads started before
+        it (a prompt chunk's rows are not kept for AHEAD more calls) and keeps
+        the later ones; a read-ahead whose reads failed is forgotten, so that
+        the next call reads again."""
+        import tempfile
+        from types import SimpleNamespace
+
+        import numpy as np
+        from streamlx.reader import RowReader
+
+        n, cols = 32, 4
+        table = np.arange(n * cols, dtype=np.uint32).reshape(n, cols)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(table.tobytes())
+            path = f.name
+        try:
+            arr = np.memmap(path, mode="r", dtype=np.uint32, shape=(n, cols))
+            rows = RowReader(SimpleNamespace(
+                _tensor_names=["weight"], _shards=[(0, n, {"weight": arr})]))
+            real, calls = os.preadv, []
+
+            def counted(fd, bufs, o):
+                calls.append(o)
+                return real(fd, bufs, o)
+
+            def held():                 # the read-aheads kept, read through
+                for _, _, reads in rows._ahead:
+                    for r in reads:
+                        r.result()
+                return [have.tolist() for have, _, _ in rows._ahead]
+
+            try:
+                with mock.patch("streamlx.reader.os.preadv",
+                                side_effect=counted):
+                    rows.ahead([2, 1])
+                    rows.ahead([3])
+                    rows.ahead([4])
+                    self.assertEqual(held(), [[1, 2], [3], [4]])
+                    rows([2, 1])        # the first: none started before it
+                    self.assertEqual(held(), [[1, 2], [3], [4]])
+                    done = len(calls)
+                    got = rows([4])     # forgets [1, 2] and [3]
+                    self.assertEqual(held(), [[4]])
+                    self.assertEqual(len(calls), done)
+                    np.testing.assert_array_equal(got[0], table[[4]])
+                    rows([3])           # read again
+                    self.assertEqual(len(calls), done + 1)
+
+                def fail(fd, bufs, o):
+                    raise OSError(errno.EIO, "injected")
+
+                with mock.patch("streamlx.reader.os.preadv", side_effect=fail):
+                    rows.ahead([9, 7])
+                    with self.assertRaises(OSError):
+                        rows([9])
+                self.assertEqual(held(), [[4]])
+                got = rows([9, 7])      # reads again, now without the error
+                np.testing.assert_array_equal(got[0], table[[9, 7]])
+            finally:
+                rows.close()
+        finally:
+            os.unlink(path)
+
     def test_qwen_ple_close_drains_inflight_reads(self):
         import importlib.util
         import os
@@ -841,7 +993,7 @@ class Keepalive(unittest.TestCase):
         if importlib.util.find_spec("mlx_vlm") is None:
             self.skipTest("needs mlx-vlm")
         import numpy as np
-        from streamlx.qwen4_exp import _PreadRows
+        from streamlx.reader import RowReader
 
         data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
         with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -852,7 +1004,7 @@ class Keepalive(unittest.TestCase):
                                   dtype=np.dtype(np.uint16))
             store = SimpleNamespace(_tensor_names=["w"],
                                     _shards=[(0, 16, {"w": arr})])
-            rows = _PreadRows(store, workers=2)
+            rows = RowReader(store, workers=2)
             entered = threading.Event()
             resume = threading.Event()
             real_preadv = os.preadv
@@ -867,11 +1019,11 @@ class Keepalive(unittest.TestCase):
                     errors.append(e)
                     raise
 
-            with mock.patch("streamlx.qwen4_exp.os.preadv",
+            with mock.patch("streamlx.reader.os.preadv",
                             side_effect=paused_preadv):
                 rows.ahead([0, 3, 7])
                 self.assertTrue(entered.wait(timeout=2.0))
-                _, outs, fut_list = rows._ahead
+                _, outs, fut_list = rows._ahead[-1]
                 closer = threading.Thread(target=rows.close)
                 closer.start()
                 time.sleep(0.02)
@@ -907,7 +1059,7 @@ class Keepalive(unittest.TestCase):
         if importlib.util.find_spec("mlx_vlm") is None:
             self.skipTest("needs mlx-vlm")
         import numpy as np
-        from streamlx.qwen4_exp import _PreadRows
+        from streamlx.reader import RowReader
 
         data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
         with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -919,7 +1071,7 @@ class Keepalive(unittest.TestCase):
                                   dtype=np.dtype(np.uint16))
             store = SimpleNamespace(_tensor_names=["w"],
                                     _shards=[(0, 16, {"w": arr})])
-            rows = _PreadRows(store, workers=2)
+            rows = RowReader(store, workers=2)
             forget = rows._forget
 
             def late_forget(fut):
@@ -936,10 +1088,10 @@ class Keepalive(unittest.TestCase):
             try:
                 # one row, one read: its held callback leaves the executor
                 # (shared, two workers in these tests) a free worker
-                with mock.patch("streamlx.qwen4_exp.os.preadv",
+                with mock.patch("streamlx.reader.os.preadv",
                                 side_effect=gated_preadv):
                     rows.ahead([3])
-                    _, outs, futs = rows._ahead
+                    _, outs, futs = rows._ahead[-1]
                     go.set()
                     wait(futs)
                 rows.close()
@@ -963,7 +1115,8 @@ class Keepalive(unittest.TestCase):
         import mlx.nn as nn
         import numpy as np
         from mlx.utils import tree_reduce
-        from streamlx.qwen4_exp import Qwen4ExpText, _PreadRows
+        from streamlx.qwen4_exp import Qwen4ExpText
+        from streamlx.reader import RowReader
 
         # 1) Partial __init__ failure closes already-opened shard fds
         data = np.arange(16 * 8, dtype=np.uint16).reshape(16, 8)
@@ -980,14 +1133,14 @@ class Keepalive(unittest.TestCase):
                                                  (16, 32, {"w": a2})])
             fds0 = set(os.listdir("/dev/fd"))
             with self.assertRaises(OSError):
-                _PreadRows(bad_store, workers=2)
+                RowReader(bad_store, workers=2)
             self.assertEqual(set(os.listdir("/dev/fd")) - fds0, set())
 
             # 2) Partial os.preadv (4 B at a time) loops and reads full rows;
             #    partial submit failure still clears _inflight via _forget
             good_store = SimpleNamespace(_tensor_names=["w"],
                                          _shards=[(0, 16, {"w": a1})])
-            rows = _PreadRows(good_store, workers=2)
+            rows = RowReader(good_store, workers=2)
             try:
                 real_preadv = os.preadv
 
@@ -995,7 +1148,7 @@ class Keepalive(unittest.TestCase):
                     b = bufs[0]
                     return real_preadv(fd, [b[:min(4, len(b))]], off)
 
-                with mock.patch("streamlx.qwen4_exp.os.preadv",
+                with mock.patch("streamlx.reader.os.preadv",
                                 side_effect=short_preadv):
                     got = rows([0, 5, 15])
                 np.testing.assert_array_equal(got[0], data[[0, 5, 15]])

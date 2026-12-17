@@ -16,8 +16,10 @@ from __future__ import annotations
 import fcntl
 import os
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as _all_done
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -319,3 +321,218 @@ class ExpertReader:
         for fd in self._fds.values():
             os.close(fd)
         self._fds.clear()
+
+
+class RowReader:
+    """Row reads of a lookup table kept as several tensors (an mlx-vlm row
+    store's `_shards` [(first row, end, {name: memmap})] and `_tensor_names`)
+    as one pread per row and tensor, of exactly its bytes, on a thread pool.
+    Qwen3.8's and Qwen4's n-gram tables (a row: 80 B of Q4 weight, 10 B of
+    scales, 10 B of biases) and DeepSeek-V4.1's Engram tables (128 + 16 + 16
+    B) keep a row in three tensors, so their memory maps fault three 16 KB
+    pages a row, one at a time; the same bytes, read in parallel, each row
+    once a call. A call returns a tuple of numpy rows (Qwen's store), or with
+    `views` ({name: MLX dtype}) {name: MLX rows shaped like the ids} (the
+    Engram store). ahead() starts the reads of rows a later call asks for, off
+    the compute thread; up to AHEAD of them stay (a pipelined step's tokens
+    start theirs one by one). A call they serve forgets the ones started
+    before it (earlier calls', a Qwen prompt chunk's ~7 MB), and one whose
+    reads failed, so that a later call reads again."""
+
+    _ex = None
+    AHEAD = 8
+
+    def __init__(self, store, workers: int = 32, views: dict | None = None):
+        self._ahead = deque(maxlen=self.AHEAD)  # (sorted ids, rows, reads)
+        self.names, self.views = tuple(store._tensor_names), views
+        self._lock = threading.Lock()
+        self._closed = False
+        self._inflight: set = set()
+        if RowReader._ex is None:
+            RowReader._ex = ThreadPoolExecutor(max_workers=workers,
+                                               thread_name_prefix="rows")
+        self.workers = workers
+        fds, self.starts, self.parts = {}, [], []
+        try:
+            for start, _end, arrays in store._shards:
+                parts = []
+                for name in store._tensor_names:
+                    a = arrays[name]
+                    fd = fds.get(a.filename)
+                    if fd is None:
+                        fd = fds[a.filename] = open_nocache(a.filename)
+                    parts.append((fd, a.offset, a.shape[1] * a.dtype.itemsize,
+                                  a.dtype))
+                self.starts.append(start)
+                self.parts.append(parts)
+        except BaseException:
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        self.starts = np.array(self.starts)
+        self.rows = store._shards[-1][1] if store._shards else 0
+        self.cols = [arrays[name].shape[1] for name in store._tensor_names]
+        self._fds = list(fds.values())
+
+    def _forget(self, fut) -> None:
+        with self._lock:
+            self._inflight.discard(fut)
+
+    def close(self) -> None:
+        """Stop accepting work, drain all outstanding reads, then close the
+        shard file descriptors opened by this reader."""
+        with self._lock:
+            self._closed = True
+            self._ahead.clear()
+            pending = list(self._inflight)
+            fds, self._fds = self._fds, []
+        if pending:
+            _all_done(pending)
+            # wait() returns before the futures' done-callbacks (_forget) have
+            # run: drop them here, so a closed reader holds no read
+            with self._lock:
+                self._inflight.difference_update(pending)
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _start(self, ids):
+        """(rows, reads): the arrays the rows of `ids` are being read into."""
+        shard = np.searchsorted(self.starts, ids, side="right") - 1
+        local = (ids - self.starts[shard]).tolist()
+        shard = shard.tolist()
+        outs = [np.empty((ids.size, c), p[3])
+                for c, p in zip(self.cols, self.parts[0])]
+
+        def read(lo, hi):
+            for i in range(lo, hi):
+                for out, (fd, off, n, _dt) in zip(outs, self.parts[shard[i]]):
+                    view = memoryview(out[i]).cast("B")
+                    base = off + local[i] * n
+                    pos = 0
+                    while pos < n:
+                        got = os.preadv(fd, [view[pos:]], base + pos)
+                        if got <= 0:
+                            raise OSError(f"short row read {pos}/{n}")
+                        pos += got
+
+        step = max(1, -(-ids.size // (4 * self.workers)))
+        futs = []
+        try:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("I/O operation on closed row reader")
+                try:
+                    for lo in range(0, ids.size, step):
+                        futs.append(self._ex.submit(
+                            read, lo, min(ids.size, lo + step)))
+                finally:
+                    self._inflight.update(futs)
+        finally:
+            for f in futs:
+                f.add_done_callback(self._forget)
+        return outs, futs
+
+    def _drop_ahead(self, e, before: bool) -> None:
+        """Drop read-ahead `e`, or (before) the ones started before it; gone
+        already (closed, AHEAD newer ones) is fine."""
+        with self._lock:
+            i = next((i for i, x in enumerate(self._ahead) if x is e), None)
+            if i is not None and before:
+                for _ in range(i):
+                    self._ahead.popleft()
+            elif i is not None:
+                del self._ahead[i]
+
+    def ahead(self, row_ids) -> None:
+        ids = np.unique(np.asarray(row_ids, dtype=np.int64).reshape(-1))
+        outs, reads = self._start(ids)
+        with self._lock:
+            if not self._closed:
+                self._ahead.append((ids, outs, reads))
+
+    def __call__(self, row_ids):
+        with self._lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed row reader")
+            entries = list(self._ahead)
+        if isinstance(row_ids, slice):          # to_quantized's row ranges
+            row_ids = np.arange(*row_ids.indices(self.rows))
+        shape = np.shape(row_ids)
+        ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
+        for e in reversed(entries):                     # the newest first
+            have, outs, reads = e
+            if ids.size and have.size:
+                at = np.minimum(np.searchsorted(have, ids), have.size - 1)
+                if (have[at] == ids).all():
+                    break
+        else:
+            e = None
+            # a row asked for twice (a repeated n-gram) is read once: these
+            # reads skip the page cache, which the memory maps' second fault
+            # would hit
+            have, at = np.unique(ids, return_inverse=True)
+            outs, reads = self._start(have)
+        try:
+            for f in reads:
+                f.result()
+        except BaseException:
+            if e is not None:
+                self._drop_ahead(e, before=False)
+            raise
+        if e is not None:
+            self._drop_ahead(e, before=True)
+        rows = tuple(o[at] for o in outs)
+        if self.views is None:
+            return rows
+        return {name: mx.array(r.reshape(*shape, r.shape[-1])).view(
+                    self.views[name], stream=mx.cpu)
+                for name, r in zip(self.names, rows)}
+
+
+def install_rows(stores) -> None:
+    """RowReader as the row reads (_read_rows) of mlx-vlm's memory-mapped
+    lookup tables: Qwen3.8's and Qwen4's n-gram stores without a row cache or
+    an interleaved copy, and DeepSeek-V4.1's Engram embeddings. Others are
+    left as they are; on a failure the readers opened so far are closed."""
+    opened = []
+    try:
+        for s in stores:
+            if hasattr(s, "_shards"):           # Qwen's n-gram store
+                if (getattr(s, "cache_rows", None) != 0
+                        or getattr(s, "_interleaved", 0) is not None):
+                    continue
+                r = RowReader(s)
+            elif isinstance(getattr(s, "_arrays", None), dict):   # Engram's
+                names = tuple(s._arrays)
+                r = RowReader(SimpleNamespace(
+                    _tensor_names=names, _shards=[
+                        (0, len(s._arrays[names[0]]), s._arrays)]),
+                    views=s._dtypes)
+            else:
+                continue
+            opened.append(r)
+            object.__setattr__(s, "_read_rows", r)
+    except BaseException:
+        for r in opened:
+            r.close()
+        raise
+
+
+def reader_of(store) -> RowReader | None:
+    """The RowReader a lookup table reads its rows by, if any."""
+    r = getattr(store, "_read_rows", None)
+    return r if isinstance(r, RowReader) else None
+
+
+def close_rows(stores) -> None:
+    """Close the RowReaders of these lookup tables (idempotent)."""
+    for s in stores:
+        r = reader_of(s)
+        if r is not None:
+            r.close()
