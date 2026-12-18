@@ -20,6 +20,9 @@ response format is made from that, so a server sorts a reply into reasoning,
 content and tool calls. A template that framing can't map whole (Qwen4's) is
 left to mlx-lm.
 
+Thinking markers (think_markers): Mistral's [THINK] and [/THINK], which
+mlx-lm 0.32.2 does not look for.
+
 generation_suffix: the tokens a template appends to ask for an answer, where
 a prompt's history ends.
 """
@@ -279,6 +282,23 @@ def generation_suffix(tokenizer, template_args: dict) -> list[int]:
     except Exception:  # noqa: BLE001 — no template, or one needing more
         return []
     return b[len(a):] if b[:len(a)] == a else []
+
+
+def think_markers(tokenizer) -> bool:
+    """Mistral's reasoning markers, [THINK] and [/THINK] (Magistral, Mistral
+    5): a token each, which mlx-lm 0.32.2 does not look for, so its server
+    sends the reasoning as content. Given to the tokenizer where its
+    vocabulary has them and mlx-lm found no markers of its own; returns
+    whether it did."""
+    if getattr(tokenizer, "has_thinking", True):
+        return False
+    vocab = tokenizer.get_vocab()
+    if "[THINK]" not in vocab or "[/THINK]" not in vocab:
+        return False
+    tokenizer._think_start, tokenizer._think_end = "[THINK]", "[/THINK]"
+    tokenizer._think_start_tokens = (vocab["[THINK]"],)
+    tokenizer._think_end_tokens = (vocab["[/THINK]"],)
+    return True
 
 
 def reply_framing(tokenizer) -> bool:
