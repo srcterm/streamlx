@@ -7,7 +7,9 @@ kernel, decode steps, two slots a layer and every expert held; drafts by
 copy give greedy decoding's tokens. The sparse attention matches a
 row-by-row reference however its rows are split into calls, and the
 DeltaProduct on mlx-lm's gated-delta kernel (ops on the CPU) a
-token-by-token one."""
+token-by-token one; the conv window it keeps holds none of the call's
+input."""
+import gc
 import json
 import os
 import shutil
@@ -271,6 +273,28 @@ class DeltaProduct(unittest.TestCase):
         self.assertLess(mx.abs(mx.concatenate([y1, y2], 1) - y).max().item(),
                         1e-5)
         self.assertLess(mx.abs(s2 - s).max().item(), 1e-5)
+
+    def test_conv_window_holds_no_chunk(self):
+        """The conv window kept for the next call is three rows of its own. A
+        slice would share, and keep alive, the whole call's conv input: on the
+        real model 3.6 GiB over 32 layers after a 3,604-token chunk."""
+        from mlx_lm.models.cache import ArraysCache
+
+        mx.random.seed(2)
+        layer = m5.GDPAttention(m5.ModelArgs.from_dict(TEXT))
+        x = mx.random.normal((1, 1024, TEXT["hidden_size"]))
+        mx.eval(layer.parameters(), x)
+        gc.collect()
+        mx.clear_cache()
+        base = mx.get_active_memory()
+        cache = ArraysCache(size=2)
+        y = layer(x, cache=cache)
+        mx.eval(y, cache.state)
+        del y
+        gc.collect()
+        mx.clear_cache()
+        conv_input = (x.shape[1] + layer.kernel - 1) * layer.n_conv * 4
+        self.assertLess(mx.get_active_memory() - base, conv_input // 4)
 
 
 if __name__ == "__main__":

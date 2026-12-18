@@ -354,8 +354,8 @@ class GDPAttention(nn.Module):
         if conv is None:
             conv = mx.zeros((b, self.kernel - 1, self.n_conv), dtype=z.dtype)
         z = mx.concatenate([conv, z], axis=1)
-        if cache is not None:
-            cache[0] = z[:, 1 - self.kernel:]
+        if cache is not None:   # a copy: a slice would keep all of z alive
+            cache[0] = mx.contiguous(z[:, 1 - self.kernel:])
         z = nn.silu(self.conv1d(z))
         q = z[..., :self.n_q].reshape(b, t, h, dk)
         k = z[..., self.n_q:self.n_q + self.n_k].reshape(b, t, h, r, dk)
