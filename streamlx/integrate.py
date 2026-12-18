@@ -1039,8 +1039,8 @@ def _vlm_hint(model: str, version: str) -> str:
 def _checkpoint_loader(model_dir: str):
     """The loader for a checkpoint mlx-lm can't run: DeepSeek-V4.1 with Engram
     layers (mlx-lm refuses them), Qwen3.8 and Qwen4 (not in mlx-lm): mlx-vlm
-    has them. Also for an oQ export of Inkling 2, which mlx-lm runs under its
-    own layout. Raises ImportError, naming what to install, when the model's
+    has them. Mistral 5: streamlx's own port (mistral5). Also for an oQ export
+    of Inkling 2, which mlx-lm runs under its own layout. Raises ImportError, naming what to install, when the model's
     code is not installed."""
     from .stindex import read_config
 
@@ -1068,6 +1068,10 @@ def _checkpoint_loader(model_dir: str):
                 is None):
             raise ImportError(hint)
         return load_qwen4_exp
+    if cfg.get("model_type") == "mistral_large5":
+        from .mistral5 import load_mistral5
+
+        return load_mistral5
     if cfg.get("model_type") in ("inkling2", "inkling2_loop"):
         try:
             import mlx_lm.models.inkling2  # noqa: F401

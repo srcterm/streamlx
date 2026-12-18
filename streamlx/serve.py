@@ -811,6 +811,9 @@ class StreamingModelProvider(srv.ModelProvider):
             if chat_formats.reply_framing(tokenizer):
                 print("[streamlx] reply framing from the checkpoint's "
                       "response_template", file=sys.stderr)
+            if chat_formats.think_markers(tokenizer):
+                print("[streamlx] reasoning between [THINK] and [/THINK]",
+                      file=sys.stderr)
             suffix = chat_formats.generation_suffix(
                 tokenizer, self.cli_args.chat_template_args)
             if suffix:
