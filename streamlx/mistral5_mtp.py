@@ -20,6 +20,8 @@ never computed.
 """
 from __future__ import annotations
 
+import os
+from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
@@ -154,6 +156,87 @@ def load_head(model_dir, model) -> MTPHead:
     return head
 
 
+class DraftVocabulary:
+    """Score selected rows of the shared output layer for drafts only.
+
+    With ranking, screen the tail using a small 2-bit projection on
+    alternate hidden channels. Score the prefix and candidates with the
+    checkpoint weights. Without ranking, use the prefix and recent IDs.
+    Both change draft confidence. Verification always uses lm.project.
+    """
+
+    def __init__(self, lm, limit: int, *, ranked: bool = False):
+        self.lm = lm
+        self.limit = limit
+        self.recent = deque(maxlen=256)
+        self.screen = self._pack(lm.lm_head) if ranked else None
+        # Keep common punctuation and short words even if the reduced
+        # projection underrates them. Rank only the disjoint tail.
+        self.prefix = limit
+        if ranked:
+            self.prefix = 4096 if lm.lm_head.weight.shape[0] >= 4096 + limit else 0
+
+    @staticmethod
+    def _pack(head):
+        # Bound temporary storage at load. Only the small packed matrix
+        # survives, before the session budgets memory for expert slots.
+        chunks = []
+        for i in range(0, head.weight.shape[0], 16384):
+            part = slice(i, i + 16384)
+            w = head.weight[part]
+            if isinstance(head, nn.QuantizedLinear):
+                bias = head.get("biases")
+                w = mx.dequantize(
+                    w, scales=head.scales[part],
+                    biases=None if bias is None else bias[part],
+                    group_size=head.group_size, bits=head.bits, mode=head.mode)
+            packed = mx.quantize(w[:, ::2], group_size=64, bits=2)
+            mx.eval(packed)
+            chunks.append(packed)
+        screen = tuple(mx.concatenate(parts) for parts in zip(*chunks))
+        mx.eval(screen)
+        return screen
+
+    def project(self, h):
+        head = self.lm.lm_head
+        if self.screen is not None:
+            n = self.limit
+            w, scales, biases = self.screen
+            coarse = mx.quantized_matmul(h[..., ::2], w, scales=scales,
+                                         biases=biases, group_size=64, bits=2)
+            # One MTP query at a time. Sort by ID to preserve tie order.
+            z = coarse[0, -1].astype(mx.float32)
+            if "bias" in head:
+                z = z + 0.5 * head.bias
+            ids = mx.argpartition(-z[self.prefix:], n - 1)[:n]
+            ids = mx.sort(ids.astype(mx.int32)) + self.prefix
+        else:
+            extra = sorted({t for t in self.recent if t >= self.prefix})
+            ids = mx.array(extra, dtype=mx.int32) if extra else None
+        if self.lm.args.unemb_logits_in_fp32:
+            h = h.astype(mx.float32)
+
+        def rows(idx):
+            if isinstance(head, nn.QuantizedLinear):
+                biases = head.get("biases")
+                y = mx.quantized_matmul(
+                    h, head.weight[idx], scales=head.scales[idx],
+                    biases=None if biases is None else biases[idx],
+                    transpose=True, group_size=head.group_size,
+                    bits=head.bits, mode=head.mode)
+            else:
+                y = h @ head.weight[idx].T
+            return y + head.bias[idx] if "bias" in head else y
+
+        if not self.prefix:
+            return rows(ids), ids
+        scores = rows(slice(self.prefix))
+        if ids is None:
+            return scores, None
+        return (mx.concatenate([scores, rows(ids)], axis=-1),
+                mx.concatenate([mx.arange(self.prefix), ids]))
+
+
 class Mistral5Draft:
     """The pipeline's drafter protocol over the head: its cache holds the
     committed (hidden, next token) pairs, a draft chains on it and trims the
@@ -163,9 +246,28 @@ class Mistral5Draft:
         self.lm = model.language_model
         self.head = load_head(model_dir, model)
         self.cache = None
+        lazy = os.getenv("STREAMLX_M5_LAZY_MIN", "0")
+        self.adaptive_chain = lazy == "auto"
+        self.lazy_min = 0.0 if self.adaptive_chain else float(lazy)
+        self.admit = os.getenv("STREAMLX_M5_ADMIT") == "1"
+        vocab = os.getenv("STREAMLX_M5_VOCAB", "0")
+        ranked = vocab == "auto"
+        limit = 2048 if ranked else int(vocab)
+        if not 0 <= self.lazy_min <= 1 or limit < 0:
+            raise ValueError("Mistral 5 needs lazy_min in [0,1] and vocab >= 0")
+        # Two channels per sample and 64 samples per quantization group.
+        # Tiny heads, tied embeddings and incompatible widths stay full.
+        self.vocab = None
+        if (0 < limit < self.lm.args.vocab_size and "lm_head" in self.lm
+                and (not ranked or self.lm.args.hidden_size % 128 == 0)):
+            self.vocab = DraftVocabulary(self.lm, limit, ranked=ranked)
+        self.proposed = 0
 
     def reset(self) -> None:
         self.cache = self.head.make_cache()
+        self.proposed = 0
+        if self.vocab is not None:
+            self.vocab.recent.clear()
 
     def _embed(self, ids):
         return self.lm.model.embed_tokens(ids)
@@ -177,12 +279,17 @@ class Mistral5Draft:
             self.reset()
         self.head.remember(self._embed(next_ids), hidden, self.cache)
         mx.eval([c.state for c in self.cache])
+        if self.vocab is not None and self.vocab.screen is None:
+            recent = self.vocab.recent
+            recent.extend(next_ids[0, -recent.maxlen:].tolist())
 
-    def draft(self, pairs, depth: int):
+    def draft(self, pairs, depth: int, *, extend=None):
         if not pairs or depth <= 0:
             return [], []
         if self.cache is None:
             self.reset()
+        if self.vocab is not None and self.vocab.screen is None:
+            self.vocab.recent.extend(t for _, t in pairs)
         rows = mx.concatenate([h for h, _ in pairs], axis=1)
         toks = mx.array([[t for _, t in pairs]], dtype=mx.int32)
         if len(pairs) > 1:              # committed context, no output read
@@ -192,15 +299,24 @@ class Mistral5Draft:
         out = self.head(self._embed(toks[:, -1:]), rows[:, -1:], self.cache)
         drafts, probs = [], []
         for j in range(depth):
-            logits = self.lm.project(out)[:, -1]
+            scores, ids = ((self.lm.project(out), None) if self.vocab is None
+                           else self.vocab.project(out))
+            logits = scores[:, -1]
             probs.append(mx.max(mx.softmax(logits.astype(mx.float32),
                                            axis=-1), axis=-1))
-            drafts.append(mx.argmax(logits, axis=-1))
+            idx = mx.argmax(logits, axis=-1)
+            drafts.append(idx if ids is None else ids[idx])
             if j + 1 < depth:
+                if j == 0 and (self.lazy_min or extend is not None):
+                    mx.eval(drafts, probs)
+                    c = probs[0].item()
+                    if c < self.lazy_min or (extend is not None and not extend(c)):
+                        break
                 out = self.head(self._embed(drafts[-1].reshape(1, 1)), out,
                                 self.cache)
         mx.eval(drafts, probs)
+        self.proposed += len(drafts)
         for c in self.cache:
-            c.trim(depth - 1)
+            c.trim(len(drafts) - 1)
         return ([int(d.item()) for d in drafts],
                 [float(p.item()) for p in probs])

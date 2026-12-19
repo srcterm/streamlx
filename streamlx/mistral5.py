@@ -655,7 +655,19 @@ class Mistral5Adapter(StandardMoEAdapter):
         self.layers = list(self.inner.layers)
         self.embed_tokens = self.inner.embed_tokens
         self.drafter = drafter
+        self.admit_drafts = getattr(drafter, "admit", False)
+        self.adaptive_chain = getattr(drafter, "adaptive_chain", False)
+        # A change in the chain length changes which exploration samples
+        # the gate excludes. Give the on probe its full window.
+        self.full_draft_probe = bool(self.admit_drafts or self.adaptive_chain
+                                     or getattr(drafter, "lazy_min", 0)
+                                     or getattr(drafter, "vocab", None))
         self.tap_layers, self.taps = (), frozenset()
+
+    def draft(self, pairs, depth, *, extend=None):
+        if extend is None:
+            return super().draft(pairs, depth)
+        return self.drafter.draft(pairs, depth, extend=extend)
 
     def prep(self, tok: int, offset: int):
         ids = mx.array([[tok]])

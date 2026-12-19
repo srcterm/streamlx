@@ -348,6 +348,208 @@ class Mistral5Pipeline(unittest.TestCase):
             self.assertTrue(mx.array_equal(c.values[..., :20, :],
                                            r.values[..., :20, :]))
 
+    def test_lazy_stops_before_chaining(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, STREAMLX_M5_LAZY_MIN="1"):
+            head = mt.Mistral5Draft(self.ref, self.dir)
+        h = mx.zeros((1, 1, TEXT["hidden_size"]), mx.bfloat16)
+        d1, p1 = head.draft([(h, 2)], 2)
+        self.assertEqual(len(d1), 1)
+        self.assertEqual(head.proposed, 1)
+        self.assertEqual([c.offset for c in head.cache[0].caches], [1, 1])
+        head.reset()
+        head.lazy_min = 0.000001
+        d2, p2 = head.draft([(h, 2)], 2)
+        self.assertEqual((d1, p1), (d2[:1], p2[:1]))
+        self.assertEqual(head.proposed, 2)
+        self.assertEqual([c.offset for c in head.cache[0].caches], [1, 1])
+        head.draft([(h, 3), (h, 4)], 2)
+        self.assertEqual([c.offset for c in head.cache[0].caches], [3, 3])
+
+    def test_vocab_matches_selected_logits(self):
+        lm = self.ref.language_model
+        vocab = mt.DraftVocabulary(lm, 32)
+        h = lm.model.embed_tokens(mx.array([[10]]))
+        full = lm.project(h)
+        scores, ids = vocab.project(h)
+        self.assertIsNone(ids)
+        self.assertTrue(mx.array_equal(scores, full[..., :32]))
+        vocab.recent.extend([240, 2, 198, 198, 240])
+        scores, ids = vocab.project(h)
+        self.assertEqual(ids.tolist(), list(range(32)) + [198, 240])
+        self.assertTrue(mx.array_equal(scores, full[..., ids]))
+
+    def test_ranked_projection_rescores_original_weights(self):
+        # A token beyond the prefix can win on its own without any
+        # appearances in the prompt. Tie order is by vocabulary ID.
+        for quantized in (False, True):
+            layer = nn.Linear(128, 8192, bias=False)
+            layer.weight = mx.zeros((8192, 128))
+            layer.weight[8000:8002] = 1
+            if quantized:
+                layer = nn.QuantizedLinear.from_linear(layer, bits=8)
+            lm = SimpleNamespace(lm_head=layer, args=self.ref.language_model.args)
+            vocab = mt.DraftVocabulary(lm, 2048, ranked=True)
+            h = mx.ones((1, 1, 128))
+            scores, ids = vocab.project(h)
+            self.assertEqual(len(set(ids.tolist())), 4096 + 2048)
+            self.assertEqual(ids[:4096].tolist(), list(range(4096)))
+            self.assertEqual(ids.tolist(), sorted(ids.tolist()))
+            self.assertEqual(ids[mx.argmax(scores)].item(), 8000)
+            self.assertTrue(mx.array_equal(scores, layer(h)[..., ids]))
+            self.assertLess(sum(p.nbytes for p in vocab.screen), layer.weight.nbytes)
+
+    def test_auto_fallback_and_chain_cache(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, STREAMLX_M5_VOCAB="auto",
+                        STREAMLX_M5_LAZY_MIN="auto"):
+            head = mt.Mistral5Draft(self.ref, self.dir)
+        self.assertIsNone(head.vocab)  # small head, no compression
+        ad = m5.Mistral5Adapter(self.ref, head)
+        self.assertTrue(ad.adaptive_chain and ad.full_draft_probe)
+        h = mx.zeros((1, 1, TEXT["hidden_size"]), mx.bfloat16)
+        for i, extend in enumerate((False, True, False)):
+            drafts, _ = ad.draft([(h, i)], 2, extend=lambda p: extend)
+            self.assertEqual(len(drafts), 1 + extend)
+            self.assertEqual([c.offset for c in head.cache[0].caches],
+                             [i + 1, i + 1])
+
+    def test_auto_chain_in_decoder(self):
+        from unittest.mock import patch
+        from streamlx.pipeline import PipelinedDecoder
+
+        model, pools = self._streamed(2)
+        with patch.dict(os.environ, STREAMLX_M5_LAZY_MIN="auto",
+                        STREAMLX_M5_ADMIT="1"):
+            head = mt.Mistral5Draft(model, self.dir)
+        ad = m5.Mistral5Adapter(model, head)
+        head.reset()
+        cache = model.make_cache()
+        seq, _ = toy.greedy(self.ref, self.ids, 18)
+        lg, rows = ad.forward_taps(mx.array([self.ids]), cache)
+        mx.eval(lg, rows)
+        ad.prime_pairs(rows[:, :-1], mx.array([self.ids[1:]]))
+        dec = PipelinedDecoder(ad, pools, cache, k_max=3, plain_fn=ad.plain,
+                               self_gate=False, lookup=0)
+        self.addCleanup(dec.close)
+        self.assertTrue(dec.gate.full_draft_probe)
+        with patch.object(dec.k_ctrl, "extend_chain",
+                          side_effect=[False, True] * 10) as extend:
+            got = dec.generate(seq[0], rows[:, -1:], len(self.ids), 18)
+        self.assertEqual(got, seq[:18])
+        self.assertEqual(extend.call_count, dec.steps)
+        self.assertEqual(head.proposed, dec.steps + dec.steps // 2)
+        self.assertGreater(dec.k_ctrl.draft_cost, 0)
+        self.assertEqual(sum(dec.k_ctrl.second_n), dec.steps // 2)
+
+    def test_chain_marginal_cost_and_exploration(self):
+        from streamlx.pipeline import AdaptiveK
+
+        ctrl = AdaptiveK()
+        self.assertTrue(ctrl.extend_chain(0.01))
+        for _ in range(6):
+            ctrl.learn_time(2, 0.18)
+            ctrl.learn_time(3, 0.24)
+        ctrl.learn_chain([.9, .8], .01)
+        self.assertFalse(ctrl.extend_chain(.1))
+        self.assertTrue(ctrl.extend_chain(.9))
+        ctrl.draft_cost = .04
+        self.assertFalse(ctrl.extend_chain(.9))
+        ctrl.t_clock += ctrl.explore_every + 1
+        self.assertTrue(ctrl.extend_chain(.1))
+        ctrl.reset_times()
+        self.assertEqual(ctrl.draft_cost, 0)
+
+    def test_full_draft_probe_recovers_after_slow_start(self):
+        from streamlx.pipeline import SelfGate
+
+        for full in (False, True):
+            gate = SelfGate(True)
+            gate.full_draft_probe = full
+            for _ in range(27):
+                gate.account(.14, 1)
+            self.assertTrue(gate.drafting)
+            gate.account(.2, 1)  # settle
+            for _ in range(8):
+                gate.account(.185, 1)
+            self.assertEqual(gate.drafting, full)
+            for _ in range(16):
+                gate.account(.18, 2)
+            self.assertEqual(gate.decisions[-1][-1], "on" if full else "off")
+
+    def test_admission_cost(self):
+        from streamlx.pipeline import AdaptiveK
+
+        k = AdaptiveK()
+        self.assertFalse(k.prefer_plain([0.1]))
+        k.t_step = {1: .12, 2: .18, 3: .25}
+        k.t_n = {1: 5, 2: 5, 3: 5}
+        self.assertTrue(k.prefer_plain([.25]))
+        self.assertFalse(k.prefer_plain([.8]))
+        self.assertFalse(k.prefer_plain([.8, .8]))
+        self.assertTrue(k.prefer_plain([.4, .4]))
+        k.t_step[1] = .17
+        self.assertFalse(k.prefer_plain([.25]))
+
+    def test_experiments_keep_greedy_and_context(self):
+        from unittest.mock import patch
+        from streamlx.pipeline import PipelinedDecoder
+
+        seq, _ = toy.greedy(self.ref, self.ids, 18)
+        m, pools = self._streamed(2)
+        with patch.dict(os.environ, STREAMLX_M5_VOCAB="32",
+                        STREAMLX_M5_LAZY_MIN="1", STREAMLX_M5_ADMIT="1"):
+            head = mt.Mistral5Draft(m, self.dir)
+        ad = m5.Mistral5Adapter(m, head)
+        ad.reset_drafter()
+        cache = m.make_cache()
+        logits, rows = ad.forward_taps(mx.array([self.ids]), cache)
+        mx.eval(logits, rows)
+        ad.prime_pairs(rows[:, :-1], mx.array([self.ids[1:]]))
+        dec = PipelinedDecoder(ad, pools, cache, k_max=3, plain_fn=ad.plain,
+                               self_gate=False, lookup=0)
+        self.addCleanup(dec.close)
+        decisions = iter([True, False] * 12)
+        with patch.object(dec.k_ctrl, "prefer_plain",
+                          side_effect=lambda _: next(decisions)):
+            got = dec.generate(seq[0], rows[:, -1:], len(self.ids), 18)
+        self.assertEqual(got, seq[:18])
+        self.assertGreater(dec.draft_tried, 0)
+        self.assertGreater(dec.skipped_drafts, 0)
+        self.assertEqual(dec.skipped_drafts, dec.plain_steps)
+        self.assertEqual(dec.draft_tried + dec.skipped_drafts, head.proposed)
+        committed = list(head.vocab.recent)
+        self.assertEqual(committed, (self.ids[1:] + got)[:len(committed)])
+        self.assertEqual([c.offset for c in head.cache[0].caches],
+                         [len(committed)] * 2)
+        head.reset()
+        self.assertFalse(head.vocab.recent)
+
+    def test_admission_after_exploring_with_gate_disabled(self):
+        from unittest.mock import patch
+        from streamlx.pipeline import PipelinedDecoder
+
+        m, pools = self._streamed(2)
+        with patch.dict(os.environ, STREAMLX_M5_ADMIT="1"):
+            head = mt.Mistral5Draft(m, self.dir)
+        ad = m5.Mistral5Adapter(m, head)
+        ad.reset_drafter()
+        cache = m.make_cache()
+        logits, rows = ad.forward_taps(mx.array([self.ids]), cache)
+        mx.eval(logits, rows)
+        dec = PipelinedDecoder(ad, pools, cache, k_max=3, plain_fn=ad.plain,
+                               self_gate=False, lookup=0)
+        self.addCleanup(dec.close)
+        pairs = [(rows[:, -1:], 2)]
+        with patch.object(dec.k_ctrl, "choose_k",
+                          side_effect=[(3, True), (2, False)]):
+            dec._draft_for(pairs, 2)
+            self.assertTrue(dec.gate.explore)
+            dec._draft_for(pairs, 2)
+            self.assertFalse(dec.gate.explore)
+
     def test_decode_with_the_head(self):
         """Greedy decoding through the pipeline with the head drafting every
         step (its random weights draft wrong most of the time): greedy's

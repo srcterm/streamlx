@@ -45,6 +45,10 @@ Adapter protocol (duck-typed):
                                 pairs since the previous call, oldest
                                 first — the drafter's own cache is its
                                 business
+    adaptive_chain             optional: draft accepts extend(first_conf)
+                                to decide whether to make a second proposal
+    admit_drafts               optional: compare verification and plain costs
+    full_draft_probe           optional: use the entire drafted gate probe
     draft_hidden(h, pos)        optional: what a pair carries for a stream
                                 (default its final hidden; a DSpark head
                                 wants several layers' outputs)
@@ -365,6 +369,7 @@ class SelfGate:
         # on less predictable text (a docstring before the code) misjudged
         # the arm, the more so as plain steps that run ahead are cheaper
         self.held = False
+        self.full_draft_probe = False
         if self.enabled:
             self.begin("off")
 
@@ -428,7 +433,8 @@ class SelfGate:
         other = self.spt[self.other()]
         early = (other is not None and self.n >= self.min_samples
                  and spt > other * (1.0 + self.early)
-                 and not (self.held and self.phase == "on"))
+                 and not ((self.held or self.full_draft_probe)
+                          and self.phase == "on"))
         if self.n >= self.probe or early:
             self.spt[self.phase] = spt
             on, off = self.spt["on"], self.spt["off"]
@@ -485,6 +491,9 @@ class AdaptiveK:
         # (their prior until measured)
         self.calib: list[float | None] = [None] * 10 + [_LK_PRIOR]
         self.calib_n = [0] * 11
+        self.draft_cost = 0.0
+        self.second = [0.0] * 10
+        self.second_n = [0] * 10
 
     @staticmethod
     def _bucket(c: float) -> int:
@@ -498,6 +507,7 @@ class AdaptiveK:
     def reset_times(self) -> None:
         """Drop step-time estimates when switching step modes."""
         self.t_step, self.t_n, self.t_last = {}, {}, {}
+        self.draft_cost = 0.0
 
     def cal(self, c: float) -> float:
         v = self.calib[self._bucket(c)]
@@ -575,6 +585,58 @@ class AdaptiveK:
                 return K, True
         return best_k, False
 
+    def _estimate(self, c):
+        """Shrink sparse observations toward the proposal probability."""
+        n = self.calib_n[self._bucket(c)]
+        return (4 * c + n * self.cal(c)) / (4 + n)
+
+    def learn_chain(self, confs, dt):
+        """Learn the cost per proposal and typical second confidence
+        given the first. Include proposals later discarded by choose_k."""
+        if not confs:
+            return
+        cost = dt / len(confs)
+        if not self.draft_cost:
+            self.draft_cost = cost
+        else:
+            self.draft_cost += self.ema * (cost - self.draft_cost)
+        if len(confs) > 1:
+            b = self._bucket(confs[0])
+            self.second_n[b] += 1
+            self.second[b] += self._estimate(confs[1])
+
+    def extend_chain(self, first: float) -> bool:
+        """Should we pay to generate proposal two? Preserve exploration.
+        The first call is already paid for. A second accepted proposal
+        adds p1*p2 tokens, at cost t3 - t2 plus one more draft call."""
+        if any(self.t_n.get(k, 0) < 3
+               or self.t_clock - self.t_last[k] > self.explore_every
+               for k in (2, 3)):
+            return True
+        b = self._bucket(first)
+        p1 = self._estimate(first)
+        # Start optimistic, so new confidence buckets get samples.
+        p2 = (4 + self.second[b]) / (4 + self.second_n[b])
+        extra = self.t_step[3] - self.t_step[2] + self.draft_cost
+        return p1 * p2 * self.t_step[2] > (1 + p1) * extra
+
+    def prefer_plain(self, confs) -> bool:
+        """Compare marginal verification costs after the draft is paid for.
+
+        Sample a plain step on low confidence until we have a local baseline.
+        Shrink sparse acceptance buckets toward the proposal's probability.
+        """
+        k = len(confs) + 1
+        if k == 1 or self.t_n.get(k, 0) < 3:
+            return False
+        if self.t_n.get(1, 0) < 3:
+            return confs[0] < 0.5
+        expected = prefix = 1.0
+        for c in confs:
+            prefix *= self._estimate(c)
+            expected += prefix
+        return self.t_step[k] > 1.02 * expected * self.t_step[1]
+
     def copy_width(self, limit: int, run: int) -> int:
         """Drafts for a step by copy: as many as the copy has predicted
         tokens so far (run, at most limit; one that ends as it starts then
@@ -628,7 +690,12 @@ class PipelinedDecoder:
         self.k_max = max(1, k_max)
         self.gate = SelfGate(bool(self_gate) and plain_fn is not None
                              and self.k_max > 1)
+        self.gate.full_draft_probe = getattr(adapter, "full_draft_probe", False)
+        self._adaptive_chain = getattr(adapter, "adaptive_chain", False)
         self.k_ctrl = AdaptiveK(adaptive)
+        self._admit = bool(plain_fn is not None
+                           and getattr(adapter, "admit_drafts", False))
+        self.skipped_drafts = 0
         self.plain_steps = 0
         # a host whose caches mutate live state in place in a way the
         # generic snapshot does not know (pooling rings, a window inside
@@ -1072,6 +1139,8 @@ class PipelinedDecoder:
         return depth <= 0 or not self.drafting or self._stale_drafter
 
     def _plain_done(self, dt: float, charge: bool = True) -> None:
+        if self._admit and self.adaptive and not self.one_forward and charge:
+            self.k_ctrl.learn_time(1, dt)
         self.plain_steps += 1
         self.k_hist[1] = self.k_hist.get(1, 0) + 1
         if charge:
@@ -1138,6 +1207,7 @@ class PipelinedDecoder:
         pend = None                    # (argmax, hidden) queued on `cur`
         while n < n_tokens:
             drafts, conf = [], []
+            skipped = None
             queued = pend is not None
             copy = not queued and self._copy_ready()
             if copy:                    # (the head gets its tokens later)
@@ -1151,6 +1221,12 @@ class PipelinedDecoder:
             else:
                 drafts, conf = self._draft_for(pairs, depth)
                 pairs = []
+                if (self._admit and self.adaptive and drafts and not ahead
+                        and not self.one_forward and not self.gate.explore
+                        and self.k_ctrl.prefer_plain(conf)):
+                    skipped = drafts[0]
+                    self.skipped_drafts += 1
+                    drafts = []
             if not drafts and self.plain_fn is not None:
                 if ahead:
                     t0 = time.perf_counter()
@@ -1172,6 +1248,9 @@ class PipelinedDecoder:
                                      charge=not (queued and self.drafting))
                 else:
                     nxt, _lg, h = self.plain_step(cur)
+                    if skipped is not None:
+                        # Plain also tells us if the first draft was right.
+                        self.k_ctrl.learn_accept(conf[:1], 1 + (skipped == nxt))
                 self.steps += 1
                 pairs.append((h, nxt))
                 if lk is not None:
@@ -1253,14 +1332,20 @@ class PipelinedDecoder:
         if self._stale_drafter:
             return [], []
         t0 = time.perf_counter()
-        drafts, conf = (list(v) for v in self.ad.draft(tok_pairs, depth))
+        chain = self._adaptive_chain and self.adaptive and depth == 2
+        if chain:
+            result = self.ad.draft(tok_pairs, depth, extend=self.k_ctrl.extend_chain)
+        else:
+            result = self.ad.draft(tok_pairs, depth)
+        drafts, conf = (list(v) for v in result)
         dt = time.perf_counter() - t0
+        if chain:
+            self.k_ctrl.learn_chain(conf, dt)
         self.t_draft += dt
         self.gate.draft_s = dt              # charged with this step's time
         if self.k_ctrl.enabled:
             K, explored = self.k_ctrl.choose_k(conf)
-            if explored:
-                self.gate.explore = True
+            self.gate.explore = explored
             return drafts[:K - 1], conf[:K - 1]
         return drafts, conf
 
@@ -1296,6 +1381,7 @@ class PipelinedDecoder:
     def stats(self) -> dict:
         return {
             "steps": self.steps,
+            **({"skipped_drafts": self.skipped_drafts} if self._admit else {}),
             "k_hist": dict(sorted(self.k_hist.items())),
             "accepted_hist": dict(sorted(self.accepted_hist.items())),
             "draft_accept": (self.draft_ok / self.draft_tried

@@ -56,6 +56,26 @@ A model larger than RAM is bound by the drive: more memory or a faster SSD means
 
 `STREAMLX_EVICT=lru` evicts the least recently used expert, `rank` ranks every layer (default `auto`); `STREAMLX_LOOKUP=0` turns off lookup drafts; `STREAMLX_KEEPALIVE=0` turns off the small GPU jobs that keep the GPU at speed while a decode waits on reads.
 
+### Experimental Mistral 5 drafting
+
+These settings apply only to Mistral 5's checkpoint head. They are off by default and can be combined. To try the adaptive settings for greedy decoding, run
+
+```sh
+STREAMLX_M5_VOCAB=auto STREAMLX_M5_LAZY_MIN=auto STREAMLX_M5_ADMIT=1 \
+  streamlx generate /path/to/model --draft-k 3 --chat-template-args '{"enable_thinking": false}' \
+  --prompt "Write a binary search in Python."
+```
+
+| Setting | Effect |
+|---|---|
+| `STREAMLX_M5_VOCAB=auto` | Rank tokens using a 2-bit projection on every other hidden channel. Score 2,048 candidates and the first 4,096 IDs with the original weights. This adds 120 MiB on NemoChonk Nano before expert pools are sized. |
+| `STREAMLX_M5_LAZY_MIN=auto` | With adaptive K up to 3, use measured draft and verification costs and expected acceptance to decide whether to generate a second proposal. |
+| `STREAMLX_M5_ADMIT=1` | After drafting, use a plain step if verifying is likely to take longer than producing the same number of tokens plainly. Applies to adaptive streamed decode. |
+
+For comparisons, `STREAMLX_M5_LAZY_MIN=0.8` stops after the first proposal below 80% confidence. `STREAMLX_M5_VOCAB=32768` restricts drafting to the first 32,768 IDs and the last 256 committed pairs' token IDs. This can miss words in languages with many high IDs.
+
+Both vocabulary settings approximate draft probabilities. The verifier still uses the full output layer. The self-gate finishes its 24-sample drafting probe with these experiments enabled. For short or less predictable responses, try `--draft-head none` to free the head's memory for experts. On this checkpoint `enable_thinking=false` selects low reasoning effort and still produces reasoning tokens.
+
 ## Python API
 
 ```python
