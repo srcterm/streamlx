@@ -1,20 +1,24 @@
 """Mistral 5 (streamlx.mistral5): a tiny random checkpoint in the layout of
 the Hub's exports (mxfp4 experts with no gate, an 8-bit embedding and head,
-everything under `language_model.`, an MTP head and a vision encoder left
-on disk) built by the port's loader. Streamed, it gives the resident
-model's logits bit for bit: a prompt past the indexer's top-k on the sorted
-kernel, decode steps, two slots a layer and every expert held; drafts by
-copy give greedy decoding's tokens. The sparse attention matches a
-row-by-row reference however its rows are split into calls, and the
-DeltaProduct on mlx-lm's gated-delta kernel (ops on the CPU) a
-token-by-token one; the conv window it keeps holds none of the call's
-input."""
+everything under `language_model.`, an MTP head with its own experts and a
+vision encoder the language model leaves on disk) built by the port's
+loader. Streamed, it gives the resident model's logits bit for bit: a
+prompt past the indexer's top-k on the sorted kernel, decode steps, two
+slots a layer and every expert held; drafts by copy give greedy decoding's
+tokens. Pipelined with the MTP head (mistral5_mtp), each stream computes
+its token as the model's forward does, bit for bit, wrong drafts rolled
+back; the head's context without outputs fills its cache as its forward
+would. The sparse attention matches a row-by-row reference however its
+rows are split into calls, and the DeltaProduct on mlx-lm's gated-delta
+kernel (ops on the CPU) a token-by-token one; the conv window it keeps
+holds none of the call's input."""
 import gc
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -23,12 +27,18 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 import toy
 from streamlx import mistral5 as m5
+from streamlx import mistral5_mtp as mt
 from streamlx.integrate import (
     _checkpoint_loader,
     load_streaming_model,
     resize_pools,
 )
+from streamlx.pipeline_adapters import greedy
 
+MTP = {"n_layers": 1, "depth": 3, "norm_strategy": "megatron",
+       "is_moe": True, "shortcut_moe": True, "nope": "nope",
+       "target_activation_layers": "-1", "dspark": None,
+       "dsa": {"topk": 8, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6}}
 TEXT = dict(model_type="mistral_large5", vocab_size=256, hidden_size=64,
             intermediate_size=128, num_attention_heads=2,
             num_key_value_heads=1, head_dim=32,
@@ -37,16 +47,19 @@ TEXT = dict(model_type="mistral_large5", vocab_size=256, hidden_size=64,
             linear_key_head_dim=32, linear_value_head_dim=16,
             n_routed_experts=16, num_experts_per_tok=4,
             moe_intermediate_size=64, moe_latent_size=32,
-            index_topk=8, index_n_heads=2, index_head_dim=32)
+            index_topk=8, index_n_heads=2, index_head_dim=32, mtp_config=MTP)
 MXFP4 = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
 AFFINE8 = {"group_size": 64, "bits": 8, "mode": "affine"}
 FP32 = ("A_log", "dt_bias", "_logit", "router_biases")
+# the head's 8-bit layers, as the Hub's export has them (its latent up
+# projection too there; here its 32 inputs are no whole 64-group)
+HEAD_8BIT = ("qkv_proj", "o_proj", "wq_b", "shared_experts.w1",
+             "shared_experts.w2", "routed_expert_down_proj")
+SHARD = "model-00001-of-00001.safetensors"
 
 
-def _write_checkpoint(root: str, seed: int = 0) -> None:
-    mx.random.seed(seed)
-    m = m5.Mistral5Text(m5.ModelArgs.from_dict(TEXT))
-    m.set_dtype(mx.bfloat16)
+def _randomized(m):
+    """m's parameters at random: float32 logits and biases, norms off one."""
     params = dict(tree_flatten(m.parameters()))
     for k, v in params.items():
         if k.endswith(FP32):
@@ -54,6 +67,13 @@ def _write_checkpoint(root: str, seed: int = 0) -> None:
         elif k.endswith("weight") and v.ndim == 1:      # norms off one
             params[k] = (1 + 0.1 * mx.random.normal(v.shape)).astype(v.dtype)
     m.update(tree_unflatten(list(params.items())))
+
+
+def _write_checkpoint(root: str, seed: int = 0) -> None:
+    mx.random.seed(seed)
+    m = m5.Mistral5Text(m5.ModelArgs.from_dict(TEXT))
+    m.set_dtype(mx.bfloat16)
+    _randomized(m)
     table = {}
 
     def pred(path, _module):
@@ -64,11 +84,27 @@ def _write_checkpoint(root: str, seed: int = 0) -> None:
 
     nn.quantize(m, class_predicate=pred)
     weights = dict(tree_flatten(m.parameters()))
-    # what the loader must leave on disk
-    weights["language_model.mtp.norm.weight"] = mx.ones((64,))
+    head = mt.MTPHead(m.language_model.args, MTP)
+    head.set_dtype(mx.bfloat16)
+    _randomized(head)
+
+    def head_pred(path, _module):
+        spec = (MXFP4 if path.endswith(("switch_mlp.w1", "switch_mlp.w2"))
+                else AFFINE8 if path.endswith(HEAD_8BIT) else None)
+        if spec is not None:
+            table[mt.PREFIX + path] = spec
+        return spec or False
+
+    nn.quantize(head, class_predicate=head_pred)
+    weights.update((mt.PREFIX + k, v)
+                   for k, v in tree_flatten(head.parameters()))
+    # what the language model leaves on disk
     weights["vision_tower.ln_pre.weight"] = mx.ones((32,))
-    mx.save_safetensors(os.path.join(root, "model-00001-of-00001.safetensors"),
-                        weights, metadata={"format": "mlx"})
+    mx.save_safetensors(os.path.join(root, SHARD), weights,
+                        metadata={"format": "mlx"})
+    with open(os.path.join(root, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {}, "weight_map": dict.fromkeys(weights, SHARD)},
+                  f)
     with open(os.path.join(root, "config.json"), "w") as f:
         json.dump({"model_type": "mistral_large5", "eos_token_id": 2,
                    "text_config": TEXT,
@@ -159,6 +195,181 @@ class Mistral5Streams(unittest.TestCase):
                     self.assertGreater(dec.draft_tried, dec.draft_ok)
                 else:
                     self.assertEqual(dec.draft_tried, 0)
+
+
+def _drafts(rng, seq, i: int, n: int, most: int, wrong: float):
+    """A step's tokens from seq[i], up to `most` and none past seq[n - 1],
+    each draft wrong with probability `wrong`; and how many are kept."""
+    vocab = TEXT["vocab_size"]
+    toks, a = [seq[i]], None
+    for j in range(1, min(int(rng.integers(1, most + 1)), n - i)):
+        t = seq[i + j]
+        if rng.random() < wrong:
+            t = (t + 1 + int(rng.integers(0, vocab - 1))) % vocab
+            a = j if a is None else a
+        toks.append(t)
+    return toks, len(toks) if a is None else a
+
+
+class Mistral5Pipeline(unittest.TestCase):
+    """The MTP head (mistral5_mtp) and the pipeline's split of the blocks
+    (Mistral5Adapter), on the toy checkpoint's random head."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="streamlx-test-m5p-")
+        _write_checkpoint(cls.dir)
+        cls.ref = m5.build(cls.dir)
+        mx.eval(cls.ref.parameters())
+        cls.ids = np.random.default_rng(0).integers(0, 256, 20).tolist()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def _streamed(self, slots: int):
+        model, _tok, pools, _reader = load_streaming_model(
+            self.dir, budget_bytes=0, k=slots,
+            loader=lambda d, **_kw: (m5.build(d), None))
+        return model, pools
+
+    def test_head_from_the_checkpoint(self):
+        from streamlx.pipeline_adapters import (
+            WholeModelAdapter,
+            adapter_for,
+            default_draft,
+            load_drafter,
+        )
+
+        self.assertEqual(default_draft(self.dir), (self.dir, 3))
+        head = load_drafter(self.dir, self.ref)
+        self.assertIsInstance(head, mt.Mistral5Draft)
+        self.assertIsInstance(adapter_for(self.ref, head), m5.Mistral5Adapter)
+        self.assertIsInstance(adapter_for(self.ref), WholeModelAdapter)
+        stored = {k[len(mt.PREFIX):]: v
+                  for k, v in mx.load(os.path.join(self.dir, SHARD)).items()
+                  if k.startswith(mt.PREFIX)}
+        got = dict(tree_flatten(head.head.parameters()))
+        self.assertEqual(sorted(got), sorted(stored))
+        for k, v in stored.items():
+            self.assertTrue(mx.array_equal(got[k], v), k)
+        self.assertEqual(head.head.depth, 3)
+        self.assertFalse(any(k.startswith("language_model.mtp")
+                             for k, _ in tree_flatten(self.ref.parameters())))
+
+    def test_streams_are_the_forward(self):
+        """Pipelined steps (up to four tokens in flight, two or four slots a
+        layer, drafts wrong at random and rolled back, the adapter's own
+        plain steps between) give each token the logits and the head's
+        hidden of the model's own forward, bit for bit."""
+        from streamlx.pipeline import PipelinedDecoder
+
+        n = 36
+        head = SimpleNamespace()        # forward_taps' rows; no drafts here
+        rad = m5.Mistral5Adapter(self.ref, head)
+        cache = self.ref.make_cache()
+        logits, _rows = rad.forward_taps(mx.array([self.ids]), cache)
+        seq, want, taps = [int(greedy(logits[0, -1]).item())], [], []
+        for _ in range(n):
+            lg, row = rad.forward_taps(mx.array([[seq[-1]]]), cache)
+            mx.eval(lg, row)
+            want.append(lg[0, -1])
+            taps.append(row)
+            seq.append(int(greedy(lg[0, -1]).item()))
+        for slots in (2, 4):
+            for wrong in (0.0, 0.4):
+                with self.subTest(slots=slots, wrong=wrong):
+                    rng = np.random.default_rng(0)
+                    m, pools = self._streamed(slots)
+                    ad = m5.Mistral5Adapter(m, head)
+                    cache = m.make_cache()
+                    mx.eval(m(mx.array([self.ids]), cache=cache))
+                    dec = PipelinedDecoder(ad, pools, cache, k_max=4,
+                                           adaptive=False, self_gate=False)
+                    self.addCleanup(dec.close)
+                    i = same = rows_same = steps = rolled = 0
+                    while i < n:
+                        if steps % 7 == 6:     # the adapter's own plain step
+                            lg, row = ad.plain(seq[i], cache)
+                            mx.eval(lg, row)
+                            same += bool(mx.array_equal(lg[0, -1], want[i]))
+                            rows_same += bool(mx.array_equal(row, taps[i]))
+                            i, steps = i + 1, steps + 1
+                            continue
+                        toks, a = _drafts(rng, seq, i, n, 4, wrong)
+                        outs, hid, snaps = dec.step(toks, len(self.ids) + i)
+                        for j in range(a):
+                            lg = ad.lm.project(hid[j])[0, -1]
+                            same += (bool(mx.array_equal(lg, want[i + j]))
+                                     and outs[j] == seq[i + j + 1])
+                            rows_same += bool(mx.array_equal(hid[j],
+                                                             taps[i + j]))
+                        dec.rollback(snaps, a)
+                        rolled += len(toks) - a
+                        i, steps = i + a, steps + 1
+                    self.assertEqual(same, n)
+                    self.assertEqual(rows_same, n)
+                    self.assertEqual(rolled > 0, wrong > 0)
+
+    def test_head_context_and_chain(self):
+        """Committed pairs whose outputs nothing reads (prime_pairs, those
+        before a draft's last) put into the head's cache the keys its
+        forward would; a draft chains `depth` tokens, each greedy under the
+        head, and trims the chain back off its cache."""
+        head = mt.Mistral5Draft(self.ref, self.dir)
+        rad = m5.Mistral5Adapter(self.ref, head)
+        logits, rows = rad.forward_taps(mx.array([self.ids]),
+                                        self.ref.make_cache())
+        nxt = self.ids[1:] + [int(greedy(logits[0, -1]).item())]
+        head.reset()
+        head.prime_pairs(rows[:, :14], mx.array([nxt[:14]]))
+        drafts, probs = head.draft(
+            [(rows[:, i:i + 1], nxt[i]) for i in range(14, 20)], 3)
+        kv = head.cache[0].caches
+        self.assertEqual([c.offset for c in kv], [20, 20])
+        # the head's forward over the same calls, then the chain by hand
+        ref = head.head.make_cache()
+        for lo, hi in ((0, 14), (14, 19), (19, 20)):
+            out = head.head(head._embed(mx.array([nxt[lo:hi]])),
+                            rows[:, lo:hi], ref)
+        want, conf = [], []
+        for j in range(3):
+            lg = self.ref.language_model.project(out)[0, -1]
+            want.append(int(mx.argmax(lg).item()))
+            conf.append(mx.softmax(lg.astype(mx.float32))[want[-1]].item())
+            if j < 2:
+                out = head.head(head._embed(mx.array([[want[-1]]])), out, ref)
+        self.assertEqual(drafts, want)
+        np.testing.assert_allclose(probs, conf, rtol=1e-6)
+        for c, r in zip(kv, ref[0].caches):
+            self.assertEqual(r.offset, 22)
+            self.assertTrue(mx.array_equal(c.keys[..., :20, :],
+                                           r.keys[..., :20, :]))
+            self.assertTrue(mx.array_equal(c.values[..., :20, :],
+                                           r.values[..., :20, :]))
+
+    def test_decode_with_the_head(self):
+        """Greedy decoding through the pipeline with the head drafting every
+        step (its random weights draft wrong most of the time): greedy's
+        tokens."""
+        from streamlx.pipeline import PipelinedDecoder
+        from streamlx.pipeline_adapters import adapter_for, load_drafter
+
+        n = 24
+        seq, _ = toy.greedy(self.ref, self.ids, n)
+        m, pools = self._streamed(2)
+        ad = adapter_for(m, load_drafter(self.dir, m))
+        ad.reset_drafter()
+        cache = m.make_cache()
+        logits, rows = ad.forward_taps(mx.array([self.ids]), cache)
+        mx.eval(logits, rows)
+        ad.prime_pairs(rows[:, :-1], mx.array([self.ids[1:]]))
+        dec = PipelinedDecoder(ad, pools, cache, k_max=3, plain_fn=ad.plain,
+                               self_gate=False, lookup=0)
+        self.addCleanup(dec.close)
+        self.assertEqual(dec.generate(seq[0], rows[:, -1:], len(self.ids), n),
+                         seq[:n])
+        self.assertGreater(dec.draft_tried, 0)
 
 
 def _attention_reference(att, x):
