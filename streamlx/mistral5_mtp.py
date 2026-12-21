@@ -246,11 +246,11 @@ class Mistral5Draft:
         self.lm = model.language_model
         self.head = load_head(model_dir, model)
         self.cache = None
-        lazy = os.getenv("STREAMLX_M5_LAZY_MIN", "0")
+        lazy = os.getenv("STREAMLX_M5_LAZY_MIN", "auto")
         self.adaptive_chain = lazy == "auto"
         self.lazy_min = 0.0 if self.adaptive_chain else float(lazy)
-        self.admit = os.getenv("STREAMLX_M5_ADMIT") == "1"
-        vocab = os.getenv("STREAMLX_M5_VOCAB", "0")
+        self.admit = os.getenv("STREAMLX_M5_ADMIT", "1") == "1"
+        vocab = os.getenv("STREAMLX_M5_VOCAB", "auto")
         ranked = vocab == "auto"
         limit = 2048 if ranked else int(vocab)
         if not 0 <= self.lazy_min <= 1 or limit < 0:

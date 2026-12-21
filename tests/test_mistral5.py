@@ -69,9 +69,10 @@ def _randomized(m):
     m.update(tree_unflatten(list(params.items())))
 
 
-def _write_checkpoint(root: str, seed: int = 0) -> None:
+def _write_checkpoint(root: str, seed: int = 0, **overrides) -> None:
     mx.random.seed(seed)
-    m = m5.Mistral5Text(m5.ModelArgs.from_dict(TEXT))
+    text = {**TEXT, **overrides}
+    m = m5.Mistral5Text(m5.ModelArgs.from_dict(text))
     m.set_dtype(mx.bfloat16)
     _randomized(m)
     table = {}
@@ -107,7 +108,7 @@ def _write_checkpoint(root: str, seed: int = 0) -> None:
                   f)
     with open(os.path.join(root, "config.json"), "w") as f:
         json.dump({"model_type": "mistral_large5", "eos_token_id": 2,
-                   "text_config": TEXT,
+                   "text_config": text,
                    "quantization": {**AFFINE8, **table}}, f)
 
 
@@ -289,6 +290,54 @@ class Mistral5Pipeline(unittest.TestCase):
         self.assertEqual(head.head.depth, 3)
         self.assertFalse(any(k.startswith("language_model.mtp")
                              for k, _ in tree_flatten(self.ref.parameters())))
+
+    def test_session_defaults(self):
+        """generate and serve should discover the head and tune it without
+        flags. Use enough rows and channels for a real ranked projection."""
+        from contextlib import closing
+        from unittest.mock import patch
+
+        from streamlx.session import load_session
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch("mlx_lm.tokenizer_utils.load", return_value=None), \
+                patch.dict(os.environ):
+            _write_checkpoint(root, vocab_size=8192, hidden_size=128)
+            for key in ("STREAMLX_M5_VOCAB", "STREAMLX_M5_LAZY_MIN",
+                        "STREAMLX_M5_ADMIT"):
+                os.environ.pop(key, None)
+            with closing(load_session(root, 0)) as sess:
+                self.assertEqual(sess.draft_k, 3)
+                self.assertIsInstance(sess.adapter, m5.Mistral5Adapter)
+                self.assertTrue(sess.adapter.adaptive_chain)
+                self.assertTrue(sess.adapter.admit_drafts)
+                self.assertTrue(sess.adapter.full_draft_probe)
+                vocab = sess.drafter.vocab
+                self.assertIsNotNone(vocab.screen)
+                self.assertEqual((vocab.prefix, vocab.limit), (4096, 2048))
+
+            os.environ.update(STREAMLX_M5_VOCAB="0", STREAMLX_M5_LAZY_MIN="0",
+                              STREAMLX_M5_ADMIT="0")
+            with closing(load_session(root, 0, draft_k=2)) as sess:
+                self.assertEqual(sess.draft_k, 2)
+                self.assertIsNone(sess.drafter.vocab)
+                self.assertFalse(sess.adapter.adaptive_chain)
+                self.assertFalse(sess.adapter.admit_drafts)
+                self.assertFalse(sess.adapter.full_draft_probe)
+
+    def test_no_draft_head(self):
+        from contextlib import closing
+        from unittest.mock import patch
+
+        from streamlx.session import load_session
+
+        with patch("mlx_lm.tokenizer_utils.load", return_value=None), \
+                patch("streamlx.session.load_drafter") as load, \
+                closing(load_session(self.dir, 0, draft_head="none")) as sess:
+            load.assert_not_called()
+            self.assertIsNone(sess.drafter)
+            self.assertIsNone(sess.adapter)
+            self.assertEqual(sess.draft_k, 0)
 
     def test_streams_are_the_forward(self):
         """Pipelined steps (up to four tokens in flight, two or four slots a
