@@ -10,7 +10,7 @@ pip install git+https://github.com/srcterm/streamlx
 streamlx serve /path/to/model
 ```
 
-That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding agent or any client. The model is a local MLX checkpoint directory. On templates that support it, `--chat-template-args '{"enable_thinking": false}'` turns thinking off. On Mistral 5 Nano Preview it selects low reasoning effort. `streamlx generate /path/to/model --prompt "..."` runs one prompt and prints speed and memory figures.
+That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding agent or any client. The model is a local MLX checkpoint directory; nothing else needs setting. Models think before they answer: `--chat-template-args '{"enable_thinking": false}'` turns it off. `streamlx generate /path/to/model --prompt "..."` runs one prompt and prints speed and memory figures.
 
 ## Features
 
@@ -22,7 +22,7 @@ That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding a
 - **Reads overlap compute.** A missed expert is read straight into its pool slot by parallel threads while the experts already in RAM run. Prefill reads each layer's experts once per chunk, the next layer's while this one computes.
 - **Prompt cache on the SSD.** Prompts are stored as compressed segments shared across turns and conversations; a request restores its longest stored prefix and prefills only the rest.
 - **Memory limit, on by default.** The pools shrink while a prompt chunk is prefilled and grow back for decoding, keeping MLX inside the GPU's working set.
-- **Stock checkpoints.** StreamLX reads checkpoints in place and serves them through `mlx_lm.server`. For supported mlx-lm and mlx-vlm models it swaps the expert layer. [Mistral 5 Nano Preview](#mistral-5-nano-preview) uses StreamLX's own text model. Pipelined decoding needs a small adapter per architecture. About 12,100 lines of Python on `mlx`, `mlx-lm` and `mlx-vlm`, with no custom kernels.
+- **Stock models and checkpoints.** Only the expert layer is swapped; checkpoints are read in place and the server is `mlx_lm.server`. MoE models with stacked `switch_mlp` experts run as they are; pipelined decoding needs a small adapter per architecture. About 10,600 lines of Python on `mlx`, `mlx-lm` and `mlx-vlm`, with no custom kernels.
 - **Exact.** Output matches the stock model token for token: `streamlx validate` checks it on a model that fits in RAM, and the tests (`python -m unittest discover -s tests`) on toy checkpoints. Drafts checked in one forward are the exception (see Limits).
 
 ## Serving numbers
@@ -55,30 +55,6 @@ A model larger than RAM is bound by the drive: more memory or a faster SSD means
 `--mlx-cache-gib auto` lowers MLX's buffer cache for a request when that saves a whole prefill pass of expert reads from the drive: of 2, 1.5, 1 and 0.5 GiB it takes the largest that gives the fewest chunks for the uncached history. It keeps 2 GiB otherwise, unless 2 GiB would not fit under `--memory-gib`, and always with `--memory-gib 0`. A long new prompt or tool output then reads the experts fewer times (DeepSeek-V4.1 on a 32 GB Mac: 1,850 new tokens in one pass instead of two, the first token after 130 s instead of 190). Different chunk boundaries round differently, so such a request can get different text, even with greedy decoding.
 
 `STREAMLX_EVICT=lru` evicts the least recently used expert, `rank` ranks every layer (default `auto`); `STREAMLX_LOOKUP=0` turns off lookup drafts; `STREAMLX_KEEPALIVE=0` turns off the small GPU jobs that keep the GPU at speed while a decode waits on reads.
-
-### Mistral 5 Nano Preview
-
-Run the text model from a local MLX checkpoint such as `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`. Both `generate` and `serve` automatically use the checkpoint's MTP head for greedy decoding when available.
-
-```sh
-MODEL=/path/to/model
-streamlx generate "$MODEL" --prompt "Write a binary search in Python."
-streamlx serve "$MODEL"
-```
-
-Pipelined expert fetching (PEF) uses up to three tokens in flight by default. The self-gate times plain steps first, then drafted steps, and can switch between them. The head stays resident either way (about 1.69 GiB on Nano). For short or less predictable responses, `--draft-head none` can be faster. It leaves the head on disk and disables lookup drafts too. Both paths overlap the mixer and shared expert with SSD reads.
-
-The following settings apply only to Mistral 5. Each can be set to `0` independently to disable that optimization.
-
-| Default | Effect |
-|---|---|
-| `STREAMLX_M5_VOCAB=auto` | Rank tokens using a 2-bit projection on every other hidden channel. Score 2,048 candidates and the first 4,096 IDs with the original weights. This adds 120 MiB on NemoChonk Nano before expert pools are sized. |
-| `STREAMLX_M5_LAZY_MIN=auto` | With adaptive K up to 3, use measured draft and verification costs and expected acceptance to decide whether to generate a second proposal. |
-| `STREAMLX_M5_ADMIT=1` | After drafting, use a plain step if verifying is likely to take longer than producing the same number of tokens plainly. Applies to adaptive streamed decode. |
-
-For comparisons, `STREAMLX_M5_LAZY_MIN=0.8` stops after the first proposal below 80% confidence. `STREAMLX_M5_VOCAB=32768` restricts drafting to the first 32,768 IDs and the last 256 committed pairs' token IDs. This can miss words in languages with many high IDs.
-
-Both vocabulary settings approximate draft probabilities. The verifier still scores the full vocabulary. The self-gate uses a full 24-sample drafting probe when any of these optimizations is active.
 
 ## Python API
 

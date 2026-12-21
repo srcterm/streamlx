@@ -1,29 +1,11 @@
-"""Mistral 5 (`mistral_large5`: NemoChonk-Nano-95B-A7B-Preview), the language
-model, for the MLX exports on the Hub (oMLX's oQ quants among them), which
-neither mlx-lm nor mlx-vlm runs yet. streamlx's own port, after two others:
-mlx-lm's open pull request #2203 (the layout of the code, a token's updates
-run as steps of mlx-lm's gated-delta kernel) and oMLX's (jundot/omlx#6567:
-the tensor names these exports carry, float32 where values mix). The modules
-are named as the checkpoint stores them, so it loads as it is. The vision
-encoder stays on disk; the MTP head is the pipeline's draft head
-(mistral5_mtp), whose streams split the blocks here (Mistral5Adapter).
+"""Mistral 5 Nano (mistral_large5), text model and resident MTP draft head.
 
-A block's residual is num_residual_streams copies: a read mixes them
-(weights sigmoid(read_logit)) before a norm, a write keeps each by
-1 - max_forget * sigmoid(-retention_logit) and adds the update times
-2 * sigmoid(write_logit).
-    read -> mixer -> write [-> read -> FFN -> write]
-The mixer is Gated DeltaProduct linear attention ("M") or NoPE multi-query
-attention ("*") whose indexer picks index_topk keys a query once the context
-is longer. The FFN is dense ("-") or a latent MoE ("E"): the routed experts
-work in a moe_latent_size space, routed by a read of the block's input (the
-shortcut), each expert w1, a tanh-clamped squared ReLU, w2 (no gate), which
-streamlx streams like any switch_mlp.
-
-Gated DeltaProduct: a token decays the state by g, makes num_householder
-delta-rule updates (L2-normalized keys), then its normalized query reads the
-state. mlx-lm's gated-delta kernel runs that with each update as a step: the
-decay rides a token's first step, its read is its last step's.
+Based on mlx-lm #2203 (DeltaProduct via the gated-delta kernel) and
+jundot/omlx#6567 (checkpoint layout and float32 mixing). The vision encoder
+stays on disk. A block reads and writes several residual streams around
+each mixer and FFN. The mixer is DeltaProduct (M) or indexed multi-query
+attention (*). The optional FFN is dense (-) or a latent MoE (E) that
+routes on the block input, so expert reads can overlap the mixer.
 """
 
 from __future__ import annotations
@@ -31,7 +13,8 @@ from __future__ import annotations
 import math
 import os
 import re
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,9 +43,8 @@ from .pipeline_adapters import StandardMoEAdapter, VlmTextModel
 from .stindex import read_config
 
 F32 = mx.float32
-# A one-token call with streamed experts runs the block's mixer and shared
-# expert while the switch reads the routed experts (LatentMoE.__call__);
-# STREAMLX_M5_DURING_READS=0 runs them after, as before (for A/Bs).
+MTP_PREFIX = "language_model.mtp."
+# Overlap the mixer and shared expert with SSD reads in both decode paths.
 DURING_READS = os.environ.get("STREAMLX_M5_DURING_READS", "1") != "0"
 # The indexer scores a pass of query rows at a time, at most this many
 # (head, row, key) float32 values (64 MiB): all 4096 rows of a chunk at 32K of
@@ -110,7 +92,10 @@ class ModelArgs(BaseModelArgs):
     index_head_dim: int = 128
     indexer_norm_eps: float = 1e-6
     unemb_logits_in_fp32: bool = True
-    mtp_config: dict | None = None        # the draft head's (mistral5_mtp)
+    mtp_config: dict | None = None
+
+    def norm(self):
+        return nn.RMSNorm(self.hidden_size, eps=self.rms_norm_eps)
 
     def __post_init__(self):
         # a block: its mixer (M or *), then at most one FFN (- or E)
@@ -121,9 +106,6 @@ class ModelArgs(BaseModelArgs):
         self.num_hidden_layers = len(self.blocks)
         if self.v_head_dim is None:
             self.v_head_dim = self.head_dim
-        # what this port does not run: shared or dense index_topk modes
-        # (every attention block here picks its own keys), fewer key heads
-        # than value heads in the linear attention
         modes = self.index_topk_pattern or ["F"] * len(self.blocks)
         if self.index_topk and any(b[0] == "*" and m != "F"
                                    for b, m in zip(self.blocks, modes)):
@@ -186,43 +168,22 @@ def _clamped_relu2(x, limit):
     return c * c
 
 
-class ClampedReLU2(nn.Module):
-    """relu(limit * tanh(x / limit)) ** 2, the clamp in float32."""
-
-    def __init__(self, limit: float):
-        super().__init__()
-        self.limit = float(limit)
-
-    def __call__(self, x):
-        return _clamped_relu2(x, self.limit)
-
-
 class FFN(nn.Module):
-    """w1, the activation, w2: a dense block's FFN, the shared expert."""
+    """The same ungated w1, activation and w2 for dense and routed experts."""
 
-    def __init__(self, dims: int, hidden: int, limit: float):
+    def __init__(self, dims, hidden, limit, *, experts=None):
         super().__init__()
-        self.w1 = nn.Linear(dims, hidden, bias=False)
-        self.w2 = nn.Linear(hidden, dims, bias=False)
-        self.activation = ClampedReLU2(limit)
+        linear = (nn.Linear if experts is None
+                  else partial(SwitchLinear, num_experts=experts))
+        self.w1 = linear(dims, hidden, bias=False)
+        self.w2 = linear(hidden, dims, bias=False)
+        self.activation = partial(_clamped_relu2, limit=float(limit))
 
-    def __call__(self, x):
-        return self.w2(self.activation(self.w1(x)))
-
-
-class SwitchFFN(nn.Module):
-    """The routed experts, FFN an expert (mlx-lm's SwitchGLU with no gate).
-    streamlx streams w1 and w2 and runs `activation` between them."""
-
-    def __init__(self, dims: int, hidden: int, n: int, limit: float):
-        super().__init__()
-        self.w1 = SwitchLinear(dims, hidden, n, bias=False)
-        self.w2 = SwitchLinear(hidden, dims, n, bias=False)
-        self.activation = ClampedReLU2(limit)
-
-    def __call__(self, x, indices):
+    def __call__(self, x, indices=None):
+        if indices is None:
+            return self.w2(self.activation(self.w1(x)))
         x = mx.expand_dims(x, (-2, -3))
-        srt = indices.size >= 64              # where SwitchGLU sorts
+        srt = indices.size >= 64              # mlx-lm's sorting threshold
         idx, inv = indices, None
         if srt:
             x, idx, inv = _gather_sort(x, indices)
@@ -247,7 +208,7 @@ class LatentMoE(nn.Module):
         self.bias_on_logits = a.router_bias_space == "logit"
         if streams:
             self.shortcut_wide_residual = StreamRead(a.num_residual_streams)
-        self.shortcut_norm = nn.RMSNorm(a.hidden_size, eps=a.rms_norm_eps)
+        self.shortcut_norm = a.norm()
         self.gate = nn.Linear(a.hidden_size, a.n_routed_experts, bias=False)
         if a.use_load_balancing_bias:
             self.router_biases = mx.zeros((a.n_routed_experts,), dtype=F32)
@@ -257,9 +218,8 @@ class LatentMoE(nn.Module):
                                              eps=a.rms_norm_eps)
         self.routed_expert_up_proj = nn.Linear(a.moe_latent_size,
                                                a.hidden_size, bias=False)
-        self.switch_mlp = SwitchFFN(a.moe_latent_size, a.moe_intermediate_size,
-                                    a.n_routed_experts,
-                                    a.activation_tanh_clamp_scale)
+        self.switch_mlp = FFN(a.moe_latent_size, a.moe_intermediate_size,
+                              a.activation_tanh_clamp_scale, experts=a.n_routed_experts)
         self.shared_experts = FFN(a.hidden_size,
                                   a.moe_intermediate_size * a.n_shared_experts,
                                   a.activation_tanh_clamp_scale)
@@ -287,10 +247,7 @@ class LatentMoE(nn.Module):
         pool = getattr(self.switch_mlp, "pool", None)
         shared = None
         if DURING_READS and pool is not None and x.shape[-2] == 1:
-            # One token, experts streamed: the router reads the block's
-            # input, so its sync does not wait for the mixer. The mixer (in
-            # x's graph) and the shared expert then run while the switch
-            # reads the routed experts, not after (pool.during_reads).
+            # The router reads the shortcut, so it can run before x is ready.
             shared = self.shared_experts(x)
             pool.during_reads = (shared,)
         return self.experts(x, shortcut, inds, w, shared)
@@ -423,18 +380,16 @@ class Indexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.dim, eps=a.indexer_norm_eps)
         self.weights_proj = nn.Linear(a.hidden_size, self.heads, bias=False)
 
-    def keys(self, x):
-        """x's keys [B, 1, T, dim]."""
-        b, t, _ = x.shape
-        return self.k_norm(self.wk(x)).reshape(b, 1, t, self.dim)
+    def keys(self, x, cache=None):
+        k = self.k_norm(self.wk(x))[:, None]
+        if cache is not None:             # indexer stores keys only
+            k, _ = cache.update_and_fetch(k, k[..., :0])
+        return k
 
     def __call__(self, x, cache=None):
-        """Key positions [B, 1, T, topk]; None while every query may see
-        all the keys it can (at most topk of them)."""
+        """Return the top key positions once the context exceeds topk."""
         b, t, _ = x.shape
-        k = self.keys(x)
-        if cache is not None:             # its keys only: no values
-            k, _ = cache.update_and_fetch(k, k[..., :0])
+        k = self.keys(x, cache)
         s = k.shape[2]
         if s <= self.topk:
             return None
@@ -484,27 +439,16 @@ class Attention(nn.Module):
                 k.reshape(b, t, self.kv_heads, self.dim).swapaxes(1, 2),
                 v.reshape(b, t, self.kv_heads, self.vdim).swapaxes(1, 2))
 
-    def remember(self, x, cache) -> None:
-        """x's keys and values, and its indexer's keys, into the cache, the
-        attention itself not computed: context whose outputs nothing reads
-        (the draft head's, mistral5_mtp)."""
-        _q, k, v = self.project(x)
-        if self.indexer is None:
-            cache.update_and_fetch(k, v)
-            return
-        cache[0].update_and_fetch(k, v)
-        ik = self.indexer.keys(x)
-        cache[1].update_and_fetch(ik, ik[..., :0])
-
-    def __call__(self, x, mask=None, cache=None):
+    def __call__(self, x, mask=None, cache=None, *, cache_only=False):
         b, t, _ = x.shape
         q, k, v = self.project(x)
-        if self.indexer is None:
-            kv, ix = cache, None
-        else:
-            kv, ix = (None, None) if cache is None else (cache[0], cache[1])
+        kv, ix = (cache[0], cache[1]) if isinstance(cache, CacheList) else (cache, None)
         if kv is not None:
             k, v = kv.update_and_fetch(k, v)
+        if cache_only:  # Committed draft context needs just the cached projections.
+            if ix is not None:
+                self.indexer.keys(x, ix)
+            return
         top = None if self.indexer is None else self.indexer(x, ix)
         sdpa = mx.fast.scaled_dot_product_attention
         if top is None:
@@ -528,28 +472,24 @@ class Block(nn.Module):
         super().__init__()
         self.is_linear = spec[0] == "M"
         n, forget = a.num_residual_streams, a.wide_residual_max_forget
-        self.input_layernorm = nn.RMSNorm(a.hidden_size, eps=a.rms_norm_eps)
+        self.input_layernorm = a.norm()
         self.attention_wide_residual = StreamLink(n, forget)
         self.self_attn = GDPAttention(a) if self.is_linear else Attention(a)
         if spec[1:]:
-            self.post_attention_layernorm = nn.RMSNorm(a.hidden_size,
-                                                       eps=a.rms_norm_eps)
+            self.post_attention_layernorm = a.norm()
             self.ffn_wide_residual = StreamLink(n, forget)
             self.mlp = (LatentMoE(a) if spec[1] == "E" else
                         FFN(a.hidden_size, a.intermediate_size,
                             a.activation_tanh_clamp_scale))
 
     def __call__(self, streams, mask=None, cache=None):
-        streams, x, short = self.mix(streams, mask, cache)
-        if "mlp" not in self:
-            return streams
-        return self.ffn(streams, x, short)
+        return self.ffn(*self.mix(streams, mask, cache))
 
     def mix(self, streams, mask=None, cache=None):
         """The block up to its FFN: (the streams after the mixer's write,
         the FFN's input, the MoE's shortcut). The pipeline's split routes
         the shortcut, then computes ffn() with a stream's own experts."""
-        mlp = self.mlp if "mlp" in self else None
+        mlp = self.get("mlp")
         x = self.attention_wide_residual.read(streams, self.input_layernorm)
         # the MoE's shortcut reads the streams the mixer was given
         short = mlp.shortcut(streams) if isinstance(mlp, LatentMoE) else None
@@ -563,6 +503,8 @@ class Block(nn.Module):
     def ffn(self, streams, x, short, routed=None, shared=None):
         """The FFN's write (a MoE's routing, route()'s, given or computed;
         with it, the shared expert's output if computed ahead)."""
+        if "mlp" not in self:
+            return streams
         if short is None:
             y = self.mlp(x)
         elif routed is None:
@@ -572,6 +514,17 @@ class Block(nn.Module):
         return self.ffn_wide_residual.write(streams, y)
 
 
+def _make_cache(layers):
+    """The trunk and MTP head each keep a separate cache for indexer keys."""
+    return [ArraysCache(size=2) if isinstance(layer.self_attn, GDPAttention)
+            else KVCache() if layer.self_attn.indexer is None
+            else CacheList(KVCache(), KVCache()) for layer in layers]
+
+
+def _attention_mask(h, cache):
+    return create_attention_mask(h, cache[0] if isinstance(cache, CacheList) else cache)
+
+
 class TextModel(nn.Module):
     def __init__(self, a: ModelArgs):
         super().__init__()
@@ -579,7 +532,7 @@ class TextModel(nn.Module):
         self.embed_tokens = nn.Embedding(a.vocab_size, a.hidden_size)
         self.layers = [Block(a, spec) for spec in a.blocks]
         self.wide_residual_readout = StreamRead(a.num_residual_streams)
-        self.norm = nn.RMSNorm(a.hidden_size, eps=a.rms_norm_eps)
+        self.norm = a.norm()
         kinds = [layer.is_linear for layer in self.layers]
         self.fa_idx = kinds.index(False) if False in kinds else None
         self.ssm_idx = kinds.index(True) if True in kinds else None
@@ -598,9 +551,7 @@ class TextModel(nn.Module):
         """(the attention blocks' mask, the DeltaProduct blocks') for the
         embeddings h [B, T, D] and the per-block cache list."""
         fa = None if self.fa_idx is None else cache[self.fa_idx]
-        if isinstance(fa, CacheList):
-            fa = fa[0]
-        return (create_attention_mask(h, fa),
+        return (_attention_mask(h, fa),
                 None if self.ssm_idx is None
                 else create_ssm_mask(h, cache[self.ssm_idx]))
 
@@ -611,8 +562,7 @@ class TextModel(nn.Module):
                                (*h.shape[:2], self.streams, h.shape[-1]))
 
     def readout(self, streams):
-        """The streams' final mix, normed: the model's output (and the hidden
-        the draft head takes, mistral5_mtp)."""
+        """The normalized hidden state shared by the output and draft heads."""
         return self.wide_residual_readout.read(streams, self.norm)
 
 
@@ -629,10 +579,7 @@ class LanguageModel(nn.Module):
         return self.model.layers
 
     def make_cache(self):
-        return [ArraysCache(size=2) if layer.is_linear
-                else KVCache() if layer.self_attn.indexer is None
-                else CacheList(KVCache(), KVCache())
-                for layer in self.model.layers]
+        return _make_cache(self.layers)
 
     def __call__(self, inputs, cache=None, **_kw):
         h = self.model(inputs, cache)
@@ -658,13 +605,7 @@ class Mistral5Text(VlmTextModel):
 
 
 class Mistral5Adapter(StandardMoEAdapter):
-    """The pipeline's split of the blocks (PipelinedDecoder): a stream
-    carries its token's residual streams; begin() runs the block's mix() and
-    routes the MoE's shortcut (LatentMoE.route), finish() its ffn() with the
-    stream's own experts. Both are the block's own methods, so a stream
-    computes its token as the model's forward does, bit for bit. Every cache
-    write is in begin(). The draft head (mistral5_mtp) takes the streams'
-    readout, the model's output before the logits."""
+    """Split each block at routing. All cache writes occur in begin()."""
 
     def __init__(self, model, drafter=None):
         lm = model.language_model
@@ -680,11 +621,6 @@ class Mistral5Adapter(StandardMoEAdapter):
                                      or getattr(drafter, "lazy_min", 0)
                                      or getattr(drafter, "vocab", None))
         self.tap_layers, self.taps = (), frozenset()
-
-    def draft(self, pairs, depth, *, extend=None):
-        if extend is None:
-            return super().draft(pairs, depth)
-        return self.drafter.draft(pairs, depth, extend=extend)
 
     def prep(self, tok: int, offset: int):
         ids = mx.array([[tok]])
@@ -704,20 +640,15 @@ class Mistral5Adapter(StandardMoEAdapter):
         streams, x, short = layer.mix(h, ctx[1] if layer.is_linear else ctx[0],
                                       cache[l])
         routed = None if short is None else layer.mlp.route(short)
-        # the routing reads the block's input: the mixer (x's graph) and the
-        # shared expert run while the stream's experts are read
-        # (state.during_reads, dispatched by the pipeline once routed)
         shared = (layer.mlp.shared_experts(x)
                   if routed is not None and DURING_READS else None)
         return SimpleNamespace(
-            h=streams, x=x, short=short, layer=layer, routed=routed,
+            h=streams, x=x, short=short, routed=routed,
             shared=shared, during_reads=None if shared is None else (shared,),
             inds=mx.zeros((0,), mx.uint32) if routed is None else routed[0])
 
     def finish(self, l, st):
-        if "mlp" not in st.layer:
-            return st.h
-        return st.layer.ffn(st.h, st.x, st.short, st.routed, st.shared)
+        return self.layers[l].ffn(st.h, st.x, st.short, st.routed, st.shared)
 
     def forward_taps(self, ids, cache):
         """The model's forward, and with a draft head its output before the
@@ -726,28 +657,276 @@ class Mistral5Adapter(StandardMoEAdapter):
         return out.logits, (None if self.drafter is None else out.hidden_states)
 
 
-def build(model_dir, model_config=None) -> Mistral5Text:
-    """The language model with lazy weights (not the vision encoder's, nor
-    the MTP head's: mistral5_mtp loads that), quantized as the checkpoint's
-    table says."""
-    root = Path(model_dir)
-    cfg = read_config(root)
-    text = Mistral5Text(ModelArgs.from_dict({**cfg["text_config"],
-                                             **(model_config or {})}))
-    weights = {}
-    for shard in sorted(root.glob("model*.safetensors")):
-        weights.update((k, v) for k, v in mx.load(str(shard)).items()
-                       if k.startswith("language_model.")
-                       and not k.startswith("language_model.mtp."))
+# -- multi-token prediction -------------------------------------------------
+class MTPBlock(nn.Module):
+    """Single residual stream with optional routing on the block input."""
+
+    def __init__(self, a: ModelArgs, cfg: dict):
+        super().__init__()
+        self.input_layernorm = a.norm()
+        self.self_attn = Attention(a)
+        self.post_attention_layernorm = a.norm()
+        self.shortcut_moe = bool(cfg.get("shortcut_moe"))
+        self.mlp = (LatentMoE(a, streams=False) if cfg.get("is_moe", True)
+                    else FFN(a.hidden_size, a.intermediate_size,
+                             a.activation_tanh_clamp_scale))
+
+    def __call__(self, x, mask, cache):
+        r = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+        h = self.post_attention_layernorm(r)
+        if isinstance(self.mlp, LatentMoE):
+            short = self.mlp.shortcut_norm(x) if self.shortcut_moe else h
+            return r + self.mlp(h, short)
+        return r + self.mlp(h)
+
+
+class MTPHead(nn.Module):
+    """The head's parameters at the checkpoint's paths under
+    `language_model.mtp.`; the embedding and lm_head are the model's."""
+
+    def __init__(self, a: ModelArgs, cfg: dict):
+        super().__init__()
+        self.depth = int(cfg.get("depth") or 1)
+        if cfg.get("norm_strategy", "megatron") == "megatron":
+            self.norm_e = a.norm()
+            self.norm_h = a.norm()
+        self.eagle_linear = nn.Linear(2 * a.hidden_size, a.hidden_size,
+                                      bias=False)
+        dsa = cfg.get("dsa") or {}
+        b = replace(a, index_topk=dsa.get("topk"),
+                    index_n_heads=dsa.get("n_heads", a.index_n_heads),
+                    index_head_dim=dsa.get("head_dim", a.index_head_dim),
+                    indexer_norm_eps=dsa.get("norm_eps", a.indexer_norm_eps))
+        self.layers = [MTPBlock(b, cfg)
+                       for _ in range(int(cfg.get("n_layers") or 1))]
+        self.norm = a.norm()
+
+    def make_cache(self):
+        return _make_cache(self.layers)
+
+    def __call__(self, e, h, cache, *, cache_only=False):
+        """Pair the next token's embedding with the preceding hidden state."""
+        if "norm_e" in self:
+            e, h = self.norm_e(e), self.norm_h(h)
+        x = self.eagle_linear(mx.concatenate([e, h], axis=-1))
+        mask = _attention_mask(x, cache[0])
+        for layer, c in zip(self.layers, cache):
+            # Earlier blocks must still provide the next block's input.
+            if cache_only and layer is self.layers[-1]:
+                layer.self_attn(layer.input_layernorm(x), cache=c, cache_only=True)
+                return
+            x = layer(x, mask, c)
+        return self.norm(x)
+
+
+class DraftVocabulary:
+    """Score selected rows of the shared output layer for drafts only.
+
+    With ranking, screen the tail using a small 2-bit projection on
+    alternate hidden channels. Score the prefix and candidates with the
+    checkpoint weights. Without ranking, use the prefix and recent IDs.
+    Both change draft confidence. Verification always uses lm.project.
+    """
+
+    def __init__(self, lm, limit: int, *, ranked: bool = False):
+        self.lm = lm
+        self.limit = limit
+        self.recent = deque(maxlen=256)
+        self.screen = self._pack(lm.lm_head) if ranked else None
+        # Keep common punctuation and short words even if the reduced
+        # projection underrates them. Rank only the disjoint tail.
+        self.prefix = limit
+        if ranked:
+            self.prefix = 4096 if lm.lm_head.weight.shape[0] >= 4096 + limit else 0
+
+    @staticmethod
+    def _pack(head):
+        # Bound temporary storage at load. Only the small packed matrix
+        # survives, before the session budgets memory for expert slots.
+        chunks = []
+        for i in range(0, head.weight.shape[0], 16384):
+            part = slice(i, i + 16384)
+            w = head.weight[part]
+            if isinstance(head, nn.QuantizedLinear):
+                bias = head.get("biases")
+                w = mx.dequantize(
+                    w, scales=head.scales[part],
+                    biases=None if bias is None else bias[part],
+                    group_size=head.group_size, bits=head.bits, mode=head.mode)
+            packed = mx.quantize(w[:, ::2], group_size=64, bits=2)
+            mx.eval(packed)
+            chunks.append(packed)
+        screen = tuple(mx.concatenate(parts) for parts in zip(*chunks))
+        mx.eval(screen)
+        return screen
+
+    def project(self, h):
+        head = self.lm.lm_head
+        if self.screen is not None:
+            n = self.limit
+            w, scales, biases = self.screen
+            coarse = mx.quantized_matmul(h[..., ::2], w, scales=scales,
+                                         biases=biases, group_size=64, bits=2)
+            # One MTP query at a time. Sort by ID to preserve tie order.
+            z = coarse[0, -1].astype(mx.float32)
+            if "bias" in head:
+                z = z + 0.5 * head.bias
+            ids = mx.argpartition(-z[self.prefix:], n - 1)[:n]
+            ids = mx.sort(ids.astype(mx.int32)) + self.prefix
+        else:
+            extra = sorted({t for t in self.recent if t >= self.prefix})
+            ids = mx.array(extra, dtype=mx.int32) if extra else None
+        if self.lm.args.unemb_logits_in_fp32:
+            h = h.astype(mx.float32)
+
+        def rows(idx):
+            if isinstance(head, nn.QuantizedLinear):
+                biases = head.get("biases")
+                y = mx.quantized_matmul(
+                    h, head.weight[idx], scales=head.scales[idx],
+                    biases=None if biases is None else biases[idx],
+                    transpose=True, group_size=head.group_size,
+                    bits=head.bits, mode=head.mode)
+            else:
+                y = h @ head.weight[idx].T
+            return y + head.bias[idx] if "bias" in head else y
+
+        if not self.prefix:
+            return rows(ids), ids
+        scores = rows(slice(self.prefix))
+        if ids is None:
+            return scores, None
+        return (mx.concatenate([scores, rows(ids)], axis=-1),
+                mx.concatenate([mx.arange(self.prefix), ids]))
+
+
+class Mistral5Draft:
+    """The pipeline's drafter protocol over the head: its cache holds the
+    committed (hidden, next token) pairs, a draft chains on it and trims the
+    chain back off. Confidence: a draft's probability under the head."""
+
+    def __init__(self, model, model_dir):
+        self.lm = model.language_model
+        self._embed = self.lm.model.embed_tokens
+        self.head = load_head(model_dir, model)
+        lazy = os.getenv("STREAMLX_M5_LAZY_MIN", "auto")
+        self.adaptive_chain = lazy == "auto"
+        self.lazy_min = 0.0 if self.adaptive_chain else float(lazy)
+        self.admit = os.getenv("STREAMLX_M5_ADMIT", "1") == "1"
+        vocab = os.getenv("STREAMLX_M5_VOCAB", "auto")
+        ranked = vocab == "auto"
+        limit = 2048 if ranked else int(vocab)
+        if not 0 <= self.lazy_min <= 1 or limit < 0:
+            raise ValueError("Mistral 5 needs lazy_min in [0,1] and vocab >= 0")
+        # Two channels per sample and 64 samples per quantization group.
+        # Tiny heads, tied embeddings and incompatible widths stay full.
+        self.vocab = None
+        if (0 < limit < self.lm.args.vocab_size and "lm_head" in self.lm
+                and (not ranked or self.lm.args.hidden_size % 128 == 0)):
+            self.vocab = DraftVocabulary(self.lm, limit, ranked=ranked)
+        self.reset()
+
+    def reset(self) -> None:
+        self.cache = self.head.make_cache()
+        self.proposed = 0
+        if self.vocab is not None:
+            self.vocab.recent.clear()
+
+    def prime_pairs(self, hidden, next_ids=None) -> None:
+        if not hidden.shape[1]:
+            return
+        self.head(self._embed(next_ids), hidden, self.cache, cache_only=True)
+        mx.eval([c.state for c in self.cache])
+        if self.vocab is not None and self.vocab.screen is None:
+            recent = self.vocab.recent
+            recent.extend(next_ids[0, -recent.maxlen:].tolist())
+
+    def draft(self, pairs, depth: int, *, extend=None):
+        if not pairs or depth <= 0:
+            return [], []
+        if self.vocab is not None and self.vocab.screen is None:
+            self.vocab.recent.extend(t for _, t in pairs)
+        rows = mx.concatenate([h for h, _ in pairs], axis=1)
+        toks = mx.array([[t for _, t in pairs]], dtype=mx.int32)
+        if len(pairs) > 1:              # committed context, no output read
+            self.head(self._embed(toks[:, :-1]), rows[:, :-1], self.cache,
+                      cache_only=True)
+        depth = min(depth, self.head.depth)
+        out = self.head(self._embed(toks[:, -1:]), rows[:, -1:], self.cache)
+        drafts, probs = [], []
+        for j in range(depth):
+            scores, ids = ((self.lm.project(out), None) if self.vocab is None
+                           else self.vocab.project(out))
+            logits = scores[:, -1]
+            probs.append(mx.max(mx.softmax(logits.astype(mx.float32),
+                                           axis=-1), axis=-1))
+            idx = mx.argmax(logits, axis=-1)
+            drafts.append(idx if ids is None else ids[idx])
+            if j + 1 < depth:
+                if j == 0 and (self.lazy_min or extend is not None):
+                    mx.eval(drafts, probs)
+                    c = probs[0].item()
+                    if c < self.lazy_min or (extend is not None and not extend(c)):
+                        break
+                out = self.head(self._embed(drafts[-1].reshape(1, 1)), out,
+                                self.cache)
+        mx.eval(drafts, probs)
+        self.proposed += len(drafts)
+        for c in self.cache:
+            c.trim(len(drafts) - 1)
+        return ([int(d.item()) for d in drafts],
+                [float(p.item()) for p in probs])
+
+
+# -- checkpoint loading ------------------------------------------------------
+def _load_weights(module, root, cfg, *, mtp=False):
+    """Match the checkpoint's per-layer quantization before strict loading.
+
+    The trunk keeps its language_model prefix. The standalone draft head
+    uses paths relative to language_model.mtp, including for quantization.
+    """
+    prefix = MTP_PREFIX if mtp else ""
+    weights = {k.removeprefix(prefix): v
+               for shard in sorted(root.glob("model*.safetensors"))
+               for k, v in mx.load(str(shard)).items()
+               if k.startswith("language_model.") and k.startswith(MTP_PREFIX) == mtp}
+    if mtp and not weights:
+        raise ValueError(f"{root}: no {MTP_PREFIX}* tensors")
     quant = cfg.get("quantization") or {}
-    default = {k: quant[k] for k in ("group_size", "bits", "mode")
-               if k in quant}
+    default = {k: quant[k] for k in ("group_size", "bits", "mode") if k in quant}
 
     def quantized(path, _module):
-        return f"{path}.scales" in weights and dict(quant.get(path, default))
+        return f"{path}.scales" in weights and dict(quant.get(prefix + path, default))
 
-    nn.quantize(text, class_predicate=quantized)
-    text.load_weights(list(weights.items()), strict=True)
+    nn.quantize(module, class_predicate=quantized)
+    module.load_weights(list(weights.items()), strict=True)
+
+
+def load_head(model_dir, model) -> MTPHead:
+    root = Path(model_dir)
+    cfg = read_config(root)
+    mtp = cfg["text_config"].get("mtp_config") or {}
+    if not mtp:
+        raise ValueError(f"{root}: no mtp_config in the text config")
+    taps = mtp.get("target_activation_layers", "-1")
+    if str(taps).strip("[] ") not in ("-1", "None") or mtp.get("dspark"):
+        raise NotImplementedError(
+            f"Mistral 5 draft head: target_activation_layers {taps!r}, dspark "
+            f"{mtp.get('dspark')!r} (this head reads the model's output and "
+            "chains its own)")
+    head = MTPHead(model.language_model.args, mtp)
+    _load_weights(head, root, cfg, mtp=True)
+    mx.eval(head.parameters())
+    head.eval()
+    return head
+
+
+def build(model_dir, model_config=None) -> Mistral5Text:
+    """Load the trunk lazily so the streaming wrapper can replace its experts."""
+    cfg = read_config(model_dir)
+    args = ModelArgs.from_dict({**cfg["text_config"], **(model_config or {})})
+    text = Mistral5Text(args)
+    _load_weights(text, Path(model_dir), cfg)
     return text
 
 

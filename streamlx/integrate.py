@@ -698,8 +698,6 @@ class StreamingSwitchGLU(nn.Module):
         if decode:
             gpu_hold(time.perf_counter() - t0)   # see pool._GpuHold
             if during:
-                # what the block handed over (pool.during_reads) computes
-                # while this call reads, instead of after it
                 mx.async_eval(*during)
         elif _PREFILL["cache"] is not None:
             self._own_cache_states()
@@ -1044,9 +1042,8 @@ def _vlm_hint(model: str, version: str) -> str:
 def _checkpoint_loader(model_dir: str):
     """The loader for a checkpoint mlx-lm can't run: DeepSeek-V4.1 with Engram
     layers (mlx-lm refuses them), Qwen3.8 and Qwen4 (not in mlx-lm): mlx-vlm
-    has them. Mistral 5: streamlx's own port (mistral5). Also for an oQ export
-    of Inkling 2, which mlx-lm runs under its own layout. Raises ImportError, naming what to install, when the model's
-    code is not installed."""
+    has them. Also handles StreamLX's Mistral 5 model and oQ exports of
+    Inkling 2. Raises ImportError with installation hints for missing models."""
     from .stindex import read_config
 
     try:

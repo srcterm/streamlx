@@ -38,11 +38,8 @@ Adapter protocol (duck-typed):
     begin(l, h, ids, ctx, cache, pos) -> state   with `state.inds`, an
                                 mx array of routed expert ids for layer l
                                 (unevaluated is fine; the core syncs it),
-                                and optionally `state.during_reads`: arrays
-                                of the layer that need none of its experts,
-                                run while they are read (Mistral 5: the
-                                mixer and shared expert; its router reads
-                                the block's input)
+                                and optional `state.during_reads` arrays to
+                                evaluate while the routed experts are read
     finish(l, state) -> h
     logits(h) -> mx array [B, 1, V]
     draft(pairs, depth) -> (list[int] drafts, list[float] confidences)
@@ -551,6 +548,10 @@ class AdaptiveK:
         else:
             self.t_step[K] = v + self.ema * (dt - v)
 
+    def _needs_sample(self, k):
+        return (self.t_n.get(k, 0) < 3
+                or self.t_clock - self.t_last.get(k, 0) > self.explore_every)
+
     def choose_k(self, confs) -> tuple[int, bool]:
         """(K, explored): K in [2, 1 + len(confs)] maximizing
         E[tokens]/t_step[K], explored when it is a K tried to learn its cost.
@@ -583,10 +584,7 @@ class AdaptiveK:
         # exploration: a candidate the time model has not measured cleanly
         # (< 3 samples) or not seen for explore_every steps gets one step
         for K in range(k_floor, kmax + 1):
-            if K == best_k:
-                continue
-            if (self.t_n.get(K, 0) < 3
-                    or self.t_clock - self.t_last.get(K, 0) > self.explore_every):
+            if K != best_k and self._needs_sample(K):
                 return K, True
         return best_k, False
 
@@ -614,9 +612,7 @@ class AdaptiveK:
         """Should we pay to generate proposal two? Preserve exploration.
         The first call is already paid for. A second accepted proposal
         adds p1*p2 tokens, at cost t3 - t2 plus one more draft call."""
-        if any(self.t_n.get(k, 0) < 3
-               or self.t_clock - self.t_last[k] > self.explore_every
-               for k in (2, 3)):
+        if self._needs_sample(2) or self._needs_sample(3):
             return True
         b = self._bucket(first)
         p1 = self._estimate(first)
@@ -626,11 +622,7 @@ class AdaptiveK:
         return p1 * p2 * self.t_step[2] > (1 + p1) * extra
 
     def prefer_plain(self, confs) -> bool:
-        """Compare marginal verification costs after the draft is paid for.
-
-        Sample a plain step on low confidence until we have a local baseline.
-        Shrink sparse acceptance buckets toward the proposal's probability.
-        """
+        """Compare verification against plain steps after paying for the draft."""
         k = len(confs) + 1
         if k == 1 or self.t_n.get(k, 0) < 3:
             return False
@@ -698,8 +690,7 @@ class PipelinedDecoder:
         self.gate.full_draft_probe = getattr(adapter, "full_draft_probe", False)
         self._adaptive_chain = getattr(adapter, "adaptive_chain", False)
         self.k_ctrl = AdaptiveK(adaptive)
-        self._admit = bool(plain_fn is not None
-                           and getattr(adapter, "admit_drafts", False))
+        self._admit = plain_fn is not None and getattr(adapter, "admit_drafts", False)
         self.skipped_drafts = 0
         self.plain_steps = 0
         # a host whose caches mutate live state in place in a way the

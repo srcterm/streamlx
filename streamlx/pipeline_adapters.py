@@ -353,10 +353,10 @@ class StandardMoEAdapter:
         self.drafter.prime_pairs(mx.concatenate([h for h, _ in pairs], axis=1),
                                  mx.array([[t for _, t in pairs]]))
 
-    def draft(self, pairs, depth: int):
+    def draft(self, pairs, depth: int, **kwargs):
         if self.drafter is None:
             return [], []
-        return self.drafter.draft(pairs, depth)
+        return self.drafter.draft(pairs, depth, **kwargs)
 
 
 class MistralLarge4Adapter(StandardMoEAdapter):
@@ -749,7 +749,7 @@ def load_drafter(path: str, model, reader=None):
 
         return VlmMtpDrafter(load_head(path, model), model)
     if mt == "mistral_large5":
-        from .mistral5_mtp import Mistral5Draft
+        from .mistral5 import Mistral5Draft
 
         return Mistral5Draft(model, path)
     try:

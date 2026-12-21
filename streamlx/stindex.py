@@ -21,8 +21,8 @@ DTYPE_SIZE = {"U32": 4, "BF16": 2, "F16": 2, "F32": 4, "U8": 1, "U16": 2,
 PROJS = ("gate_proj", "up_proj", "down_proj")
 # inkling2: gate and up in one projection, gate rows even and up rows odd
 FUSED = ("gate_up_proj", "down_proj")
-# no gate (Mistral 5's w1, an activation, w2)
-UNGATED = ("up_proj", "down_proj")
+# Mistral 5's switch has w1 and w2 only. A switch with w3 uses DS_PROJ.
+UNGATED = {"w1": "up_proj", "w2": "down_proj"}
 DS_PROJ = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj",
            "w13": "gate_up_proj"}
 # global_scale: nvfp4's tensor scale, one float per expert
@@ -43,11 +43,8 @@ _RE_FUSED = re.compile(
     r"^(?:model\.)?(?:language_model\.)?(.+?)\.mlp\.experts\."
     r"(gate_up_proj|down_proj)\.(weight|scales|biases|global_scale)$")
 _RE_SWITCH = re.compile(
-    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.switch_mlp\.(?:.+\.)?"
-    r"(gate_proj|up_proj|down_proj)\.(weight|scales|biases|global_scale)$")
-# a switch_mlp named w1, w2: no gate (with a w3 it would be DS_PROJ's)
-_RE_SWITCH_W = re.compile(
-    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.switch_mlp\.(w[123])\."
+    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.switch_mlp\."
+    r"(?:(?:.+\.)?(gate_proj|up_proj|down_proj)|(w[123]))\."
     r"(weight|scales|biases|global_scale)$")
 
 
@@ -144,15 +141,9 @@ class SafetensorsIndex:
                 proj = DS_PROJ.get(m.group(2), m.group(2))
                 self._switch.setdefault(base, {}).setdefault(proj, {})[m.group(3)] = loc
                 continue
-            if (m := _RE_SWITCH.match(norm) or _RE_SWITCH_W.match(norm)) is not None:
-                base, proj, part = m.group(1), m.group(2), m.group(3)
-                self._switch.setdefault(base, {}).setdefault(proj, {})[part] = loc
-        for projs in self._switch.values():
-            if "w1" in projs:
-                names = DS_PROJ if "w3" in projs else {"w1": "up_proj",
-                                                       "w2": "down_proj"}
-                for raw in [p for p in projs if p in names]:
-                    projs[names[raw]] = projs.pop(raw)
+            if (m := _RE_SWITCH.match(norm)) is not None:
+                base, proj, numbered, part = m.groups()
+                self._switch.setdefault(base, {}).setdefault(proj or numbered, {})[part] = loc
         # Quantization table: bits/group_size come from here (mixed-precision
         # checkpoints override per path), shapes only cross-check. Keys are
         # normalized so mlx-vlm's "language_model." prefix matches either way.
@@ -177,8 +168,7 @@ class SafetensorsIndex:
     def switch_triples(self, layer: int,
                        tag: str | None = None) -> dict[str, dict[str, TensorLoc]]:
         """{proj: {weight/scales[/biases][/global_scale]: TensorLoc}} for
-        one MoE layer, over PROJS or, for inkling2's layout, FUSED, or for
-        experts with no gate, UNGATED.
+        one MoE layer, over PROJS, FUSED or the ungated w1/w2 pair.
 
         `tag` overrides the module path for non-trunk MoE blocks (a draft
         head's, at `mtp.{s}` or `mtp.layers.{i}`). biases are optional (the
@@ -187,8 +177,11 @@ class SafetensorsIndex:
         """
         base = tag if tag is not None else f"layers.{layer}"
         out = self._switch.get(base, {})
-        projs = (FUSED if "gate_up_proj" in out
-                 else PROJS if "gate_proj" in out or not out else UNGATED)
+        projs = FUSED if "gate_up_proj" in out else PROJS
+        if "w1" in out:
+            names = DS_PROJ if "w3" in out else UNGATED
+            out = {names[k]: v for k, v in out.items() if k in names}
+            projs = PROJS if "gate_proj" in out else UNGATED.values()
         missing = [(p, q) for p in projs for q in ("weight", "scales")
                    if q not in out.get(p, {})]
         if missing:
