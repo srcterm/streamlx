@@ -661,6 +661,7 @@ class StreamingSwitchGLU(nn.Module):
         w = scores if self.pool.act_weights else None
         decode = indices.shape[0] * indices.shape[1] == 1  # shape is metadata
         hint, self.pool.call_hint = self.pool.call_hint, None
+        during, self.pool.during_reads = self.pool.during_reads, None
         if hint is not None and decode:
             idx = (np.array(indices) if hint.idx is None
                    else hint.idx.reshape(indices.shape))
@@ -696,6 +697,10 @@ class StreamingSwitchGLU(nn.Module):
         idx = np.array(indices)  # materializes the gate's selection (sync)
         if decode:
             gpu_hold(time.perf_counter() - t0)   # see pool._GpuHold
+            if during:
+                # what the block handed over (pool.during_reads) computes
+                # while this call reads, instead of after it
+                mx.async_eval(*during)
         elif _PREFILL["cache"] is not None:
             self._own_cache_states()
         uniq = list(dict.fromkeys(idx.reshape(-1).tolist()))

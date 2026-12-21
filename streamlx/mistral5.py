@@ -29,6 +29,7 @@ decay rides a token's first step, its read is its last step's.
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from functools import partial
@@ -59,6 +60,10 @@ from .pipeline_adapters import StandardMoEAdapter, VlmTextModel
 from .stindex import read_config
 
 F32 = mx.float32
+# A one-token call with streamed experts runs the block's mixer and shared
+# expert while the switch reads the routed experts (LatentMoE.__call__);
+# STREAMLX_M5_DURING_READS=0 runs them after, as before (for A/Bs).
+DURING_READS = os.environ.get("STREAMLX_M5_DURING_READS", "1") != "0"
 # The indexer scores a pass of query rows at a time, at most this many
 # (head, row, key) float32 values (64 MiB): all 4096 rows of a chunk at 32K of
 # context at once would be 2 GiB.
@@ -278,15 +283,26 @@ class LatentMoE(nn.Module):
         return inds, w * self.scale
 
     def __call__(self, x, shortcut):
-        return self.experts(x, shortcut, *self.route(shortcut))
+        inds, w = self.route(shortcut)
+        pool = getattr(self.switch_mlp, "pool", None)
+        shared = None
+        if DURING_READS and pool is not None and x.shape[-2] == 1:
+            # One token, experts streamed: the router reads the block's
+            # input, so its sync does not wait for the mixer. The mixer (in
+            # x's graph) and the shared expert then run while the switch
+            # reads the routed experts, not after (pool.during_reads).
+            shared = self.shared_experts(x)
+            pool.during_reads = (shared,)
+        return self.experts(x, shortcut, inds, w, shared)
 
-    def experts(self, x, shortcut, inds, w):
+    def experts(self, x, shortcut, inds, w, shared=None):
         """The block's output once its routing (route()) is known: the
-        pipeline's split computes it with a stream's own experts."""
+        pipeline's split computes it with a stream's own experts. `shared`:
+        the shared expert's output on x, when computed ahead."""
         y = self.switch_mlp(self.routed_expert_down_proj(shortcut), inds)
         y = (y * w[..., None].astype(y.dtype)).sum(axis=-2)
         y = self.routed_expert_up_proj(self.routed_expert_norm(y))
-        return y + self.shared_experts(x)
+        return y + (self.shared_experts(x) if shared is None else shared)
 
 
 # -- Gated DeltaProduct linear attention --------------------------------------

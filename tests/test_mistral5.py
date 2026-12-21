@@ -157,6 +157,39 @@ class Mistral5Streams(unittest.TestCase):
         for i, (a, b) in enumerate(zip(_run(model, self.ids), self.want)):
             self.assertTrue(mx.array_equal(a, b), f"held, call {i}")
 
+    def test_during_reads(self):
+        """A one-token call with streamed experts hands its switch the
+        block's mixer and shared expert (pool.during_reads), which the
+        switch dispatches once routed, while it reads: every streamed
+        layer's call takes it, none is left over, and the outputs are the
+        same bits with and without."""
+        from unittest.mock import patch
+
+        import streamlx.integrate as integ
+
+        real, handed = integ.mx.async_eval, []
+
+        def spy(*arrays):
+            if len(arrays) == 1 and arrays[0].shape == (1, 1, TEXT["hidden_size"]):
+                handed.append(arrays[0])
+            return real(*arrays)
+
+        steps = 6
+        for on in (True, False):
+            with self.subTest(during_reads=on), \
+                    patch.object(m5, "DURING_READS", on), \
+                    patch.object(integ.mx, "async_eval", spy):
+                handed.clear()
+                model, _tok, pools, _reader = load_streaming_model(
+                    self.dir, budget_bytes=0, k=2,
+                    loader=lambda d, **_kw: (m5.build(d), None))
+                got = _run(model, self.ids, steps)
+                for i, (a, b) in enumerate(zip(got, self.want)):
+                    self.assertTrue(mx.array_equal(a, b), f"call {i}")
+                self.assertTrue(all(p.during_reads is None
+                                    for p in pools.values()))
+                self.assertEqual(len(handed), steps * len(pools) if on else 0)
+
     def test_copy_drafts(self):
         """serve's decoding with no draft head: plain steps while experts
         stream; once every expert is held, copies checked in one forward,

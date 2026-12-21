@@ -342,6 +342,13 @@ class StreamingSwitchMLP:
         # .rows = the experts the stream read itself, .idx = its routing when
         # the caller already synced it (None: the switch syncs as usual)
         self.call_hint = None
+        # what a block hands its NEXT one-token switch call to run on the GPU
+        # while the call reads its experts: arrays that need the layer's
+        # input but not its experts (Mistral 5: the mixer and the shared
+        # expert, since its router reads the block's input). Dispatched right
+        # after the routing sync; the block uses them as it would anyway, so
+        # outputs do not change.
+        self.during_reads = None
 
         self.pool = {p: {part: mx.zeros(
             (n_slots,) + self.triples_loc[p][part].shape[1:],
