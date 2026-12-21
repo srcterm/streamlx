@@ -37,7 +37,12 @@ Adapter protocol (duck-typed):
     masks(h, cache) -> ctx      opaque, handed to begin()
     begin(l, h, ids, ctx, cache, pos) -> state   with `state.inds`, an
                                 mx array of routed expert ids for layer l
-                                (unevaluated is fine; the core syncs it)
+                                (unevaluated is fine; the core syncs it),
+                                and optionally `state.during_reads`: arrays
+                                of the layer that need none of its experts,
+                                run while they are read (Mistral 5: the
+                                mixer and shared expert; its router reads
+                                the block's input)
     finish(l, state) -> h
     logits(h) -> mx array [B, 1, V]
     draft(pairs, depth) -> (list[int] drafts, list[float] confidences)
@@ -850,6 +855,9 @@ class PipelinedDecoder:
             held.update(dict.fromkeys(rest, rd))
         s.need = need = [e for e in uniq if e in held]
         s.reads = tuple(dict.fromkeys(held[e] for e in need))
+        during = getattr(st, "during_reads", None)
+        if during:
+            mx.async_eval(*during)       # computes while the reads run
 
     def _read(self, l: int, fn, *args):
         """fn(*args) on a read thread, its interval logged for the layers'

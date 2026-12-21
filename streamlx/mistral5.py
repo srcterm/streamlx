@@ -560,14 +560,15 @@ class Block(nn.Module):
                                             self.post_attention_layernorm)
         return streams, x, short
 
-    def ffn(self, streams, x, short, routed=None):
-        """The FFN's write (a MoE's routing, route()'s, given or computed)."""
+    def ffn(self, streams, x, short, routed=None, shared=None):
+        """The FFN's write (a MoE's routing, route()'s, given or computed;
+        with it, the shared expert's output if computed ahead)."""
         if short is None:
             y = self.mlp(x)
         elif routed is None:
             y = self.mlp(x, short)
         else:
-            y = self.mlp.experts(x, short, *routed)
+            y = self.mlp.experts(x, short, *routed, shared)
         return self.ffn_wide_residual.write(streams, y)
 
 
@@ -703,14 +704,20 @@ class Mistral5Adapter(StandardMoEAdapter):
         streams, x, short = layer.mix(h, ctx[1] if layer.is_linear else ctx[0],
                                       cache[l])
         routed = None if short is None else layer.mlp.route(short)
+        # the routing reads the block's input: the mixer (x's graph) and the
+        # shared expert run while the stream's experts are read
+        # (state.during_reads, dispatched by the pipeline once routed)
+        shared = (layer.mlp.shared_experts(x)
+                  if routed is not None and DURING_READS else None)
         return SimpleNamespace(
             h=streams, x=x, short=short, layer=layer, routed=routed,
+            shared=shared, during_reads=None if shared is None else (shared,),
             inds=mx.zeros((0,), mx.uint32) if routed is None else routed[0])
 
     def finish(self, l, st):
         if "mlp" not in st.layer:
             return st.h
-        return st.layer.ffn(st.h, st.x, st.short, st.routed)
+        return st.layer.ffn(st.h, st.x, st.short, st.routed, st.shared)
 
     def forward_taps(self, ids, cache):
         """The model's forward, and with a draft head its output before the

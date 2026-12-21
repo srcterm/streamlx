@@ -309,40 +309,44 @@ class Mistral5Pipeline(unittest.TestCase):
             want.append(lg[0, -1])
             taps.append(row)
             seq.append(int(greedy(lg[0, -1]).item()))
-        for slots in (2, 4):
-            for wrong in (0.0, 0.4):
-                with self.subTest(slots=slots, wrong=wrong):
-                    rng = np.random.default_rng(0)
-                    m, pools = self._streamed(slots)
-                    ad = m5.Mistral5Adapter(m, head)
-                    cache = m.make_cache()
-                    mx.eval(m(mx.array([self.ids]), cache=cache))
-                    dec = PipelinedDecoder(ad, pools, cache, k_max=4,
-                                           adaptive=False, self_gate=False)
-                    self.addCleanup(dec.close)
-                    i = same = rows_same = steps = rolled = 0
-                    while i < n:
-                        if steps % 7 == 6:     # the adapter's own plain step
-                            lg, row = ad.plain(seq[i], cache)
-                            mx.eval(lg, row)
-                            same += bool(mx.array_equal(lg[0, -1], want[i]))
-                            rows_same += bool(mx.array_equal(row, taps[i]))
-                            i, steps = i + 1, steps + 1
-                            continue
-                        toks, a = _drafts(rng, seq, i, n, 4, wrong)
-                        outs, hid, snaps = dec.step(toks, len(self.ids) + i)
-                        for j in range(a):
-                            lg = ad.lm.project(hid[j])[0, -1]
-                            same += (bool(mx.array_equal(lg, want[i + j]))
-                                     and outs[j] == seq[i + j + 1])
-                            rows_same += bool(mx.array_equal(hid[j],
-                                                             taps[i + j]))
-                        dec.rollback(snaps, a)
-                        rolled += len(toks) - a
-                        i, steps = i + a, steps + 1
-                    self.assertEqual(same, n)
-                    self.assertEqual(rows_same, n)
-                    self.assertEqual(rolled > 0, wrong > 0)
+        from unittest.mock import patch
+
+        for slots, wrong, during in ((2, 0.0, True), (2, 0.4, True),
+                                     (4, 0.0, True), (4, 0.4, True),
+                                     (2, 0.4, False), (4, 0.0, False)):
+            with self.subTest(slots=slots, wrong=wrong, during=during), \
+                    patch.object(m5, "DURING_READS", during):
+                rng = np.random.default_rng(0)
+                m, pools = self._streamed(slots)
+                ad = m5.Mistral5Adapter(m, head)
+                cache = m.make_cache()
+                mx.eval(m(mx.array([self.ids]), cache=cache))
+                dec = PipelinedDecoder(ad, pools, cache, k_max=4,
+                                       adaptive=False, self_gate=False)
+                self.addCleanup(dec.close)
+                i = same = rows_same = steps = rolled = 0
+                while i < n:
+                    if steps % 7 == 6:     # the adapter's own plain step
+                        lg, row = ad.plain(seq[i], cache)
+                        mx.eval(lg, row)
+                        same += bool(mx.array_equal(lg[0, -1], want[i]))
+                        rows_same += bool(mx.array_equal(row, taps[i]))
+                        i, steps = i + 1, steps + 1
+                        continue
+                    toks, a = _drafts(rng, seq, i, n, 4, wrong)
+                    outs, hid, snaps = dec.step(toks, len(self.ids) + i)
+                    for j in range(a):
+                        lg = ad.lm.project(hid[j])[0, -1]
+                        same += (bool(mx.array_equal(lg, want[i + j]))
+                                 and outs[j] == seq[i + j + 1])
+                        rows_same += bool(mx.array_equal(hid[j],
+                                                         taps[i + j]))
+                    dec.rollback(snaps, a)
+                    rolled += len(toks) - a
+                    i, steps = i + a, steps + 1
+                self.assertEqual(same, n)
+                self.assertEqual(rows_same, n)
+                self.assertEqual(rolled > 0, wrong > 0)
 
     def test_head_context_and_chain(self):
         """Committed pairs whose outputs nothing reads (prime_pairs, those
