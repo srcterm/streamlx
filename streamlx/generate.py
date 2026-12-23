@@ -11,18 +11,17 @@ With no options the expert pools take what the memory limit leaves (95% of
 the GPU working set the system recommends, less the model's resident part
 and 4 GiB) and give a prompt chunk's working memory room during prefill
 (integrate.prefill_plan), the prompt goes through the checkpoint's chat
-template (--raw: as it is), and a checkpoint that carries a draft head
-(Qwen3.8, Qwen4, DeepSeek-V4.1, Inkling 2) decodes pipelined with it.
+template (--raw: as it is), and a checkpoint that carries a supported draft
+head (Qwen3.8, Qwen4, DeepSeek-V4.1, Inkling 2, Mistral 5) uses it.
 
 A draft head decodes through streamlx.pipeline: K tokens in flight, so each
 token's expert reads overlap the others' compute; greedy output identical
 to plain decoding, except where a step's drafts are checked in one forward
 (Inkling 2 Mini, or every expert in memory): there the text can take the
 other of two about tied tokens. A self-gate times drafting against plain
-decoding and keeps whichever is faster. DeepSeek-V4.1, Qwen3.8, Qwen4 and
-Inkling 2 carry their heads in the checkpoint (--draft-head <model dir> where
-it is not the default); otherwise --draft-head is an mlx-vlm block drafter's
-directory, e.g. Mistral Large 4's DSpark head split out once with `python -m
+decoding and keeps whichever is faster. For an external head, --draft-head
+takes an mlx-vlm block drafter's directory, e.g. Mistral Large 4's DSpark
+head split out once with `python -m
 mlx_vlm.split_mtp --model <checkpoint> --output <dir> --q-bits 4`.
 A model with a head or none also drafts by copy where the reply repeats the
 prompt or itself (pipeline.Lookup; which models, and how many tokens a step:
@@ -79,12 +78,12 @@ def main() -> int:
                     help="JSON for the chat template, e.g. "
                          "'{\"enable_thinking\": false}'")
     ap.add_argument("--draft-head", default="auto",
-                    help="draft head: pipelined decoding. Default: the "
-                         "checkpoint's own if it carries one, else plain "
-                         "decoding; a directory; none: plain")
+                    help="draft head directory, auto (use the checkpoint's "
+                         "supported head by default) or none (disable all "
+                         "drafts, including lookup)")
     ap.add_argument("--draft-k", type=int, default=None,
                     help="tokens in flight with a draft head (default: 3 "
-                         "for Qwen3.8, Qwen4 and Inkling 2, 6 for "
+                         "for Qwen3.8, Qwen4, Inkling 2 and Mistral 5, 6 for "
                          "DeepSeek-V4.1, else 4)")
     args = ap.parse_args()
 

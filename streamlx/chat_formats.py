@@ -281,6 +281,19 @@ def generation_suffix(tokenizer, template_args: dict) -> list[int]:
     return b[len(a):] if b[:len(a)] == a else []
 
 
+def think_markers(tokenizer) -> bool:
+    """Supply Mistral's reasoning markers when mlx-lm misses them."""
+    if getattr(tokenizer, "has_thinking", True):
+        return False
+    vocab = tokenizer.get_vocab()
+    if "[THINK]" not in vocab or "[/THINK]" not in vocab:
+        return False
+    tokenizer._think_start, tokenizer._think_end = "[THINK]", "[/THINK]"
+    tokenizer._think_start_tokens = (vocab["[THINK]"],)
+    tokenizer._think_end_tokens = (vocab["[/THINK]"],)
+    return True
+
+
 def reply_framing(tokenizer) -> bool:
     """A model that writes its own message framing (inkling2: its template
     has no generation prompt; the reply opens each part with a content-type

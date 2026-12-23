@@ -20,7 +20,8 @@ Drafting: an mlx-vlm drafter (DSpark / DFlash / MTP heads, ``pip install
 mlx-vlm``; ``load_drafter``). Without one the core runs K=1.
 
 Other layer shapes have their own adapters (``adapter_for``):
-mistral_large4 here, deepseek_v41, qwen4_exp and inkling2 in their modules.
+mistral_large4 here, deepseek_v41, qwen4_exp, inkling2 and mistral_large5
+(mistral5) in their modules.
 """
 from __future__ import annotations
 
@@ -352,10 +353,10 @@ class StandardMoEAdapter:
         self.drafter.prime_pairs(mx.concatenate([h for h, _ in pairs], axis=1),
                                  mx.array([[t for _, t in pairs]]))
 
-    def draft(self, pairs, depth: int):
+    def draft(self, pairs, depth: int, **kwargs):
         if self.drafter is None:
             return [], []
-        return self.drafter.draft(pairs, depth)
+        return self.drafter.draft(pairs, depth, **kwargs)
 
 
 class MistralLarge4Adapter(StandardMoEAdapter):
@@ -459,6 +460,10 @@ def adapter_for(model, drafter=None):
         from .inkling2 import Inkling2Adapter
 
         return Inkling2Adapter(model, drafter)
+    if mt == "mistral_large5" and drafter is not None:
+        from .mistral5 import Mistral5Adapter
+
+        return Mistral5Adapter(model, drafter)
     if drafter is None and mt not in _SPLIT:
         return WholeModelAdapter(model)
     try:
@@ -677,7 +682,7 @@ def _vlm_target(model, cfg):
 # Model types whose checkpoints carry their own draft head, and the tokens in
 # flight that suit it.
 HEAD_K = {"qwen4_exp": 3, "qwen4_moe": 3, "deepseek_v41": 6, "inkling2": 3,
-          "inkling2_loop": 4}
+          "inkling2_loop": 4, "mistral_large5": 3}
 
 
 def checkpoint_head(model_dir) -> str | None:
@@ -726,9 +731,10 @@ def load_drafter(path: str, model, reader=None):
     """A pipeline drafter for `model` from an mlx-vlm drafter directory, e.g.
     `python -m mlx_vlm.split_mtp --model <checkpoint with its draft head>
     --output <dir> --q-bits 4` (Mistral Large 4's DSpark head). DeepSeek-V4.1,
-    Qwen3.8, Qwen4 and Inkling 2 read their heads from the checkpoint: `path`
-    is the model directory (V4.1's streams through `reader`, the model's expert
-    reader; Inkling 2's is dense and resident, 4-bit)."""
+    Qwen3.8, Qwen4, Inkling 2 and Mistral 5 read their heads from the
+    checkpoint: `path` is the model directory (V4.1's streams through
+    `reader`, the model's expert reader; Inkling 2's is dense and resident,
+    4-bit; Mistral 5's is resident, its experts too)."""
     mt = getattr(getattr(model, "args", None), "model_type", None)
     if mt == "deepseek_v41":
         from .deepseek_v41_dspark import V41DSpark
@@ -742,6 +748,10 @@ def load_drafter(path: str, model, reader=None):
         from .qwen4_exp import load_head
 
         return VlmMtpDrafter(load_head(path, model), model)
+    if mt == "mistral_large5":
+        from .mistral5 import Mistral5Draft
+
+        return Mistral5Draft(model, path)
     try:
         from mlx_vlm.speculative.drafters import load_drafter as _load
     except ImportError as e:

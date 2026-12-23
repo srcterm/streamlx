@@ -661,6 +661,7 @@ class StreamingSwitchGLU(nn.Module):
         w = scores if self.pool.act_weights else None
         decode = indices.shape[0] * indices.shape[1] == 1  # shape is metadata
         hint, self.pool.call_hint = self.pool.call_hint, None
+        during, self.pool.during_reads = self.pool.during_reads, None
         if hint is not None and decode:
             idx = (np.array(indices) if hint.idx is None
                    else hint.idx.reshape(indices.shape))
@@ -696,6 +697,8 @@ class StreamingSwitchGLU(nn.Module):
         idx = np.array(indices)  # materializes the gate's selection (sync)
         if decode:
             gpu_hold(time.perf_counter() - t0)   # see pool._GpuHold
+            if during:
+                mx.async_eval(*during)
         elif _PREFILL["cache"] is not None:
             self._own_cache_states()
         uniq = list(dict.fromkeys(idx.reshape(-1).tolist()))
@@ -1039,9 +1042,8 @@ def _vlm_hint(model: str, version: str) -> str:
 def _checkpoint_loader(model_dir: str):
     """The loader for a checkpoint mlx-lm can't run: DeepSeek-V4.1 with Engram
     layers (mlx-lm refuses them), Qwen3.8 and Qwen4 (not in mlx-lm): mlx-vlm
-    has them. Also for an oQ export of Inkling 2, which mlx-lm runs under its
-    own layout. Raises ImportError, naming what to install, when the model's
-    code is not installed."""
+    has them. Also handles StreamLX's Mistral 5 model and oQ exports of
+    Inkling 2. Raises ImportError with installation hints for missing models."""
     from .stindex import read_config
 
     try:
@@ -1068,6 +1070,10 @@ def _checkpoint_loader(model_dir: str):
                 is None):
             raise ImportError(hint)
         return load_qwen4_exp
+    if cfg.get("model_type") == "mistral_large5":
+        from .mistral5 import load_mistral5
+
+        return load_mistral5
     if cfg.get("model_type") in ("inkling2", "inkling2_loop"):
         try:
             import mlx_lm.models.inkling2  # noqa: F401

@@ -255,6 +255,7 @@ def switch_forward(x: mx.array, indices: mx.array, triples: dict,
 
     With gate and up in one projection (inkling2: gate rows even, up rows
     odd) the call mirrors that model's Experts: act(gate, up), its own.
+    With no gate (Mistral 5's w1 and w2), act(up).
     """
     x = mx.expand_dims(x, -2 if sorted_indices else (-2, -3))
 
@@ -270,6 +271,9 @@ def switch_forward(x: mx.array, indices: mx.array, triples: dict,
     if "gate_up_proj" in triples:
         gu = qmm(x, "gate_up_proj")
         return qmm(act(gu[..., 0::2], gu[..., 1::2]), "down_proj").squeeze(-2)
+    if "gate_proj" not in triples:
+        # no gate (Mistral 5): up, the model's activation, down
+        return qmm(act(qmm(x, "up_proj")), "down_proj").squeeze(-2)
 
     def esc(vec, eidx, like):
         sc = vec[eidx].astype(like.dtype)
@@ -338,6 +342,9 @@ class StreamingSwitchMLP:
         # .rows = the experts the stream read itself, .idx = its routing when
         # the caller already synced it (None: the switch syncs as usual)
         self.call_hint = None
+        # Independent GPU work for the next one-token switch call, such as
+        # Mistral 5's mixer and shared expert. Dispatch once routing is known.
+        self.during_reads = None
 
         self.pool = {p: {part: mx.zeros(
             (n_slots,) + self.triples_loc[p][part].shape[1:],
