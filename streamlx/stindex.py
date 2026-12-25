@@ -30,20 +30,16 @@ PARTS = ("weight", "scales", "biases", "global_scale")
 # a float format's (bits, group size, mode) by bits x group size
 _FP_MODES = {64: (4, 16, "nvfp4"), 128: (4, 32, "mxfp4"), 256: (8, 32, "mxfp8")}
 
-# Single-pass pre-index patterns matching normalized tensor names (leading
-# `language_model.` stripped) -> capture group 1 is the block base (`layers.i`,
-# `mtp.s`, `mtp.layers.i`, ...).
+# Group 1 of each normalized tensor name is the block base (layers.i,
+# mtp.s, mtp.layers.i, ...).
 _RE_SRC = re.compile(
-    r"^(?:model\.)?(?:llm\.|language_model\.)?(.+?)\.mlp\.experts\."
+    r"^(?:llm\.)?(.+?)\.mlp\.experts\."
     r"(w13|w2)_weight(_scale|_amax)?$")
-_RE_DS = re.compile(
-    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.experts\.(w13|w[123])\."
+_RE_EXPERTS = re.compile(
+    r"^(.+?)\.(?:mlp|ffn)\.experts\.(w13|w[123]|gate_up_proj|down_proj)\."
     r"(weight|scales|biases|global_scale)$")
-_RE_FUSED = re.compile(
-    r"^(?:model\.)?(?:language_model\.)?(.+?)\.mlp\.experts\."
-    r"(gate_up_proj|down_proj)\.(weight|scales|biases|global_scale)$")
 _RE_SWITCH = re.compile(
-    r"^(?:model\.)?(.+?)\.(?:mlp|ffn)\.switch_mlp\."
+    r"^(.+?)\.(?:mlp|ffn)\.switch_mlp\."
     r"(?:(?:.+\.)?(gate_proj|up_proj|down_proj)|(w[123]))\."
     r"(weight|scales|biases|global_scale)$")
 
@@ -135,8 +131,7 @@ class SafetensorsIndex:
                     part, loc = "global_scale", replace(loc, derived=True)
                 self._switch.setdefault(base, {}).setdefault(proj, {})[part] = loc
                 continue
-            m = _RE_DS.match(norm) or _RE_FUSED.match(norm)
-            if m is not None:
+            if (m := _RE_EXPERTS.match(norm)) is not None:
                 base = m.group(1)
                 proj = DS_PROJ.get(m.group(2), m.group(2))
                 self._switch.setdefault(base, {}).setdefault(proj, {})[m.group(3)] = loc
@@ -146,7 +141,7 @@ class SafetensorsIndex:
                 self._switch.setdefault(base, {}).setdefault(proj or numbered, {})[part] = loc
         # Quantization table: bits/group_size come from here (mixed-precision
         # checkpoints override per path), shapes only cross-check. Keys are
-        # normalized so mlx-vlm's "language_model." prefix matches either way.
+        # normalized like the tensor names.
         # An oQ DeepSeek-V4.1 export keeps its table under its own key.
         quant = {}
         try:
@@ -163,7 +158,9 @@ class SafetensorsIndex:
 
     @staticmethod
     def _norm(key: str) -> str:
-        return key.removeprefix("language_model.")
+        # mlx-vlm uses language_model.model, mlx-lm also uses model.language_model.
+        key = key.removeprefix("language_model.")
+        return key.removeprefix("model.").removeprefix("language_model.")
 
     def switch_triples(self, layer: int,
                        tag: str | None = None) -> dict[str, dict[str, TensorLoc]]:

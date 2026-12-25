@@ -272,15 +272,7 @@ class Hosts(unittest.TestCase):
         self.addCleanup(ck.close)
         seq, want = toy.greedy(ck.ref, PROMPT, N)
         with _evict("rank"):
-            try:
-                m, pools = ck.streaming(4)
-            except KeyError as e:
-                if "missing switch tensors" not in str(e):
-                    raise
-                # (the package layout's kimi_k3 keeps its layers under
-                # model.language_model, which the index does not map)
-                self.skipTest(f"streamlx does not stream this mlx-lm's "
-                              f"kimi_k3: {e}")
+            m, pools = ck.streaming(4)
             got_seq, got = toy.greedy(m, PROMPT, N)
         self.assertEqual(got_seq, seq)
         for a, b in zip(got, want):
