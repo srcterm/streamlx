@@ -27,16 +27,17 @@ This starts an OpenAI-compatible server at `http://localhost:8080/v1` using a lo
 
 ## Serving numbers
 
-**M4 MacBook Air, 32 GB.** `streamlx serve <model>` with its defaults and thinking off, driven by a coding agent (pi): a cold first prompt of about 1,600 tokens, two or three requests per task. Checkpoints on a USB4 SSD (~3 GB/s peak).
+**M4 MacBook Air, 32 GB**, USB4 SSD (~3 GB/s peak), `streamlx serve` defaults. A pi coding task with two or three requests, replayed with fixed tool results for Qwen4 and Nano. Prefill covers the first uncached prompt (1,300–1,650 tokens). Thinking off where supported, low reasoning effort on Nano.
 
-| Model | Checkpoint | Pools | Prefill | Decode | Peak memory |
+| Model | Checkpoint | Decode pools | Prefill | Decode | Peak memory |
 |---|---|---|---|---|---|
-| Inkling-2-Mini, oQ4e | 16 GB | 12.8 GiB (all of it) | 210 tok/s | 21–23 tok/s | 16.2 GiB |
-| Qwen3.8-Flash-Next, oQ4e | 99 GB | 16.4–18.2 GiB | 56 tok/s | 5.8–7.7 tok/s | 23.7 GiB |
+| Inkling-2-Mini, oQ4e | 16 GB | 12.8 GiB (all experts) | 210 tok/s | 21–23 tok/s | 16.2 GiB |
+| Qwen4-35B-A3B, oQ4e | 35 GB | 16.9 GiB (all experts) | 136–167 tok/s | 21.2–23.3 tok/s | 20.3 GiB |
+| NemoChonk-Nano-95B-A7B Preview, oQ4e | 58 GB | 14.8–16.5 GiB | 73–79 tok/s | 9.5–10.5 tok/s | 23.7 GiB |
+| Qwen3.8-Flash-Next, oQ4e | 106 GB | 16.4–18.2 GiB | 56 tok/s | 5.8–7.7 tok/s | 23.7 GiB |
 | DeepSeek-V4.1-Flash, oQ2.5e | 343 GB | 8.9–10.7 GiB | 14 tok/s | 1.7–2.0 tok/s | 24.0 GiB |
-| Inkling-2-Small, oQ2e | 181 GB | 13.3–15.1 GiB | 26 tok/s | 1.3–1.5 tok/s | 23.9 GiB |
 
-A model larger than RAM is bound by the drive: more memory or a faster SSD means **more speed**. A model that fits is read into the pools at load and runs at mlx-lm's speed.
+When the pools hold every routed expert, decoding can reuse them all from RAM. Larger pools reduce the number of experts fetched from the SSD, and a faster drive shortens the wait for each read.
 
 ## Options
 
