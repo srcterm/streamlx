@@ -1,7 +1,6 @@
 """Inkling 2's draft head (`mtp.safetensors` next to the checkpoint) for the
-pipeline: a block drafter of the DSpark family that neither mlx-lm nor
-mlx-vlm has. Standalone: nothing else imports it but
-pipeline_adapters.load_drafter.
+pipeline. This DSpark block drafter reads taps from mlx-lm's Inkling 2
+and quantizes its projections at load time.
 
   context   per committed position, the target's residual entering layers
             5 / 11 / ... / 41 and its final normalized output (the adapter's
