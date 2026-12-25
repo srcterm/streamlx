@@ -10,7 +10,7 @@ pip install git+https://github.com/srcterm/streamlx
 streamlx serve /path/to/model
 ```
 
-That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding agent or any client. The model is a local MLX checkpoint directory; nothing else needs setting. Models think before they answer: `--chat-template-args '{"enable_thinking": false}'` turns it off. `streamlx generate /path/to/model --prompt "..."` runs one prompt and prints speed and memory figures.
+This starts an OpenAI-compatible server at `http://localhost:8080/v1` using a local MLX checkpoint. For chat templates that support it, `--chat-template-args '{"enable_thinking": false}'` turns thinking off. `streamlx generate /path/to/model --prompt "..."` runs one prompt and prints speed and memory figures.
 
 ## Features
 
@@ -22,7 +22,7 @@ That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding a
 - **Reads overlap compute.** A missed expert is read straight into its pool slot by parallel threads while the experts already in RAM run. Prefill reads each layer's experts once per chunk, the next layer's while this one computes.
 - **Prompt cache on the SSD.** Prompts are stored as compressed segments shared across turns and conversations; a request restores its longest stored prefix and prefills only the rest.
 - **Memory limit, on by default.** The pools shrink while a prompt chunk is prefilled and grow back for decoding, keeping MLX inside the GPU's working set.
-- **Stock models and checkpoints.** Only the expert layer is swapped; checkpoints are read in place and the server is `mlx_lm.server`. MoE models with stacked `switch_mlp` experts run as they are; pipelined decoding needs a small adapter per architecture. About 10,600 lines of Python on `mlx`, `mlx-lm` and `mlx-vlm`, with no custom kernels.
+- **Stock checkpoints.** StreamLX reads checkpoints in place and serves them through `mlx_lm.server`. It streams stacked `switch_mlp` experts and uses an adapter per architecture for pipelined decoding.
 - **Exact.** Output matches the stock model token for token: `streamlx validate` checks it on a model that fits in RAM, and the tests (`python -m unittest discover -s tests`) on toy checkpoints. Drafts checked in one forward are the exception (see Limits).
 
 ## Serving numbers
@@ -69,7 +69,7 @@ print(aggregate_stats(pools))      # hits, misses, fetch time
 
 ## Limits
 
-- Apple Silicon with macOS 14 or later (MLX's requirement) and Python 3.11 or later, one request at a time, local checkpoint directories.
+- Apple Silicon with macOS 14 or later and Python 3.11 or later. macOS 14 uses MLX 0.32.x. The server handles one request at a time from local checkpoint directories.
 - Pipelined decoding covers greedy requests; requests that sample or ask for logprobs decode plainly.
 - On models with attention head size 256 (Qwen3.5 / 3.6), long prefills use MLX's fused attention kernel, which differs from the stock path in the last bits.
 - Drafts checked in one forward (Inkling 2 Mini's draft head; any draft head or lookup drafts on a model whose experts are all in memory) go through other kernels than a forward of one token, so where two tokens are about tied the text can take the other one. `--draft-head none` decodes plainly.
@@ -95,4 +95,4 @@ The Mini's 16 GB 4-bit export fits a 32 GB Mac whole, with room for a long conve
 | 64k | 129 tok/s | 12 tok/s | 1.2 s | 19.6 GiB |
 | 128k | 90 tok/s | 8 tok/s | 1.9 s | 21.7 GiB |
 
-v0.3; interfaces may change.
+**v0.4.0** · Interfaces may change.
