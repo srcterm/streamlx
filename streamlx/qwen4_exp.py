@@ -1,6 +1,5 @@
-"""Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4 (`qwen4_moe`: the same model at
-other sizes), through mlx-vlm's model (mlx-lm has none): the checkpoint loader,
-its draft head and the pipeline adapter. Needs mlx-vlm (Qwen4: 0.8.3 or later).
+"""Checkpoint loader and pipeline adapter for mlx-vlm's Qwen3.8-Flash-Next
+(`qwen4_exp`) and Qwen4 (`qwen4_moe`). mlx-vlm loads the bundled MTP head.
 
 Loader. mlx-vlm builds the model; `load_qwen4_exp` only
   - keeps the PLE table (Qwen3.8's 30 GiB, Qwen4-35B-A3B's 12) out of the
@@ -17,10 +16,6 @@ Loader. mlx-vlm builds the model; `load_qwen4_exp` only
     Qwen's `tokenizer-compat/` beside it (tokenizer.json and a Jinja chat
     template) unless --trust-remote-code is given.
 
-Draft head. The checkpoint's own `mtp.*` tensors in mlx-vlm's drafter, resident,
-at the bits the checkpoint records for them: `load_head`, `--draft-head` being
-the model directory.
-
 Adapter. A block is  [PLE] -> hc mix -> attention -> inject -> hc mix
                      -> MoE (routing boundary) -> inject
 with the residual as hc_count parallel copies. begin() runs up to the router,
@@ -35,7 +30,6 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
-from mlx import nn
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock as _MoeBlock
 from mlx_vlm.models.qwen4_exp.language import (
     _create_qwen3_5_ssm_mask,
@@ -54,7 +48,7 @@ from .pipeline_adapters import (
     token_ids,
 )
 from .reader import install_rows, reader_of
-from .stindex import read_config, read_weight_map
+from .stindex import read_weight_map
 
 
 def _route(blk, x):
@@ -191,24 +185,20 @@ def _tokenizer_dir(root: Path, tokenizer_config: dict) -> Path:
         "--trust-remote-code to run that code")
 
 
-def _eos_ids(root: Path, cfg: dict):
-    """The stop tokens as mlx-lm's load_config takes them: the eos_token_id of
-    generation_config.json over config.json's (Qwen4's config.json has none at
-    the top: [<|im_end|>, <|endoftext|>] are in its generation config)."""
-    try:
-        gen = json.loads((root / "generation_config.json").read_text())
-    except (OSError, ValueError):
-        gen = {}
-    return gen.get("eos_token_id") or cfg.get("eos_token_id")
+def _load_tokenizer(root: Path, options: dict):
+    """Keep the checkpoint's stop tokens even when using tokenizer-compat/."""
+    from mlx_lm.tokenizer_utils import load
+    from mlx_lm.utils import load_config
+
+    return load(_tokenizer_dir(root, options), tokenizer_config_extra=options,
+                eos_token_ids=load_config(root).get("eos_token_id"))
 
 
 def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
     """load_streaming_model's loader for these checkpoints."""
     import mlx_vlm.utils as vu
-    from mlx_lm.tokenizer_utils import load as load_tokenizer
 
     root = Path(model_dir)
-    cfg = read_config(root)
     orig = vu.load_config
     with tempfile.TemporaryDirectory(prefix="streamlx-ple-") as tmp:
         manifest = Path(tmp) / "ple-store.json"
@@ -231,50 +221,11 @@ def load_qwen4_exp(model_dir, tokenizer_config=None, model_config=None):
     try:
         _ple_scale(lm, root)
         install_rows(text.row_tables())
-        tokenizer_config = tokenizer_config or {}
-        tok = load_tokenizer(_tokenizer_dir(root, tokenizer_config),
-                             tokenizer_config_extra=tokenizer_config,
-                             eos_token_ids=_eos_ids(root, cfg))
+        tok = _load_tokenizer(root, tokenizer_config or {})
     except BaseException:
         text.close()
         raise
     return text, tok
-
-
-def load_head(model_dir, model):
-    """mlx-vlm's drafter on the checkpoint's `mtp.*` tensors, resident."""
-    from mlx_vlm.models.qwen4_exp.fp8 import convert_qwen4_exp_fp8_weights
-    from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
-    from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
-        Qwen4ExpMTPDraftModel,
-    )
-
-    root = Path(model_dir)
-    cfg = read_config(root)
-    wmap = read_weight_map(root)
-    keys = [k for k in wmap if k.startswith("mtp.")]
-    weights = {}
-    for shard in {wmap[k] for k in keys}:
-        tensors = mx.load(str(root / shard))
-        weights.update((k, tensors[k]) for k in keys if wmap[k] == shard)
-    head = Qwen4ExpMTPDraftModel(
-        Qwen4ExpMTPConfig.from_dict({"text_config": cfg["text_config"]}))
-    weights = head.sanitize(convert_qwen4_exp_fp8_weights(weights))
-    record = cfg["quantization"]
-    default = {k: record[k] for k in ("bits", "group_size", "mode")}
-    quantized = {k[:-len(".scales")] for k in weights if k.endswith(".scales")}
-
-    def predicate(path, _module):
-        if path not in quantized:
-            return False
-        return dict(record.get(f"mtp.{path}", default))
-
-    nn.quantize(head, class_predicate=predicate)
-    head.load_weights(list(weights.items()))
-    del weights
-    mx.eval(head.parameters())
-    head.eval()
-    return head
 
 
 class Qwen4ExpAdapter(StandardMoEAdapter):

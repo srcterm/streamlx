@@ -16,8 +16,7 @@ shared expert run twice per layer, a few percent of the layer; the
 expert gather runs once), and ``finish`` calls the block for real, so
 whatever routing op is installed on the block class is the one used.
 
-Drafting: an mlx-vlm drafter (DSpark / DFlash / MTP heads, ``pip install
-mlx-vlm``; ``load_drafter``). Without one the core runs K=1.
+Drafting uses the checkpoint's own head or an mlx-vlm drafter (load_drafter).
 
 Other layer shapes have their own adapters (``adapter_for``):
 mistral_large4 here, deepseek_v41, qwen4_exp, inkling2 and mistral_large5
@@ -744,18 +743,12 @@ def load_drafter(path: str, model, reader=None):
         from .inkling2_dspark import Inkling2Draft
 
         return Inkling2Draft(model, path)
-    if mt == "qwen4_exp":
-        from .qwen4_exp import load_head
-
-        return VlmMtpDrafter(load_head(path, model), model)
     if mt == "mistral_large5":
         from .mistral5 import Mistral5Draft
 
         return Mistral5Draft(model, path)
-    try:
-        from mlx_vlm.speculative.drafters import load_drafter as _load
-    except ImportError as e:
-        raise ImportError("draft heads need mlx-vlm: pip install mlx-vlm") from e
+    from mlx_vlm.speculative.drafters import load_drafter as _load
+
     draft, kind = _load(path)
     if kind == "mtp":
         return VlmMtpDrafter(draft, model)

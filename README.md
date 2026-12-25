@@ -10,7 +10,7 @@ pip install git+https://github.com/srcterm/streamlx
 streamlx serve /path/to/model
 ```
 
-That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding agent or any client. The model is a local MLX checkpoint directory; nothing else needs setting. Models think before they answer: `--chat-template-args '{"enable_thinking": false}'` turns it off. `streamlx generate /path/to/model --prompt "..."` runs one prompt and prints speed and memory figures.
+This starts an OpenAI-compatible server at `http://localhost:8080/v1` using a local MLX checkpoint. For chat templates that support it, `--chat-template-args '{"enable_thinking": false}'` turns thinking off. `streamlx generate /path/to/model --prompt "..."` runs one prompt and prints speed and memory figures.
 
 ## Features
 
@@ -22,21 +22,22 @@ That is an OpenAI-compatible server on `http://localhost:8080/v1` for a coding a
 - **Reads overlap compute.** A missed expert is read straight into its pool slot by parallel threads while the experts already in RAM run. Prefill reads each layer's experts once per chunk, the next layer's while this one computes.
 - **Prompt cache on the SSD.** Prompts are stored as compressed segments shared across turns and conversations; a request restores its longest stored prefix and prefills only the rest.
 - **Memory limit, on by default.** The pools shrink while a prompt chunk is prefilled and grow back for decoding, keeping MLX inside the GPU's working set.
-- **Stock models and checkpoints.** Only the expert layer is swapped; checkpoints are read in place and the server is `mlx_lm.server`. MoE models with stacked `switch_mlp` experts run as they are; pipelined decoding needs a small adapter per architecture. About 10,600 lines of Python on `mlx`, `mlx-lm` and `mlx-vlm`, with no custom kernels.
+- **Stock checkpoints.** StreamLX reads checkpoints in place and serves them through `mlx_lm.server`. It streams stacked `switch_mlp` experts and uses an adapter per architecture for pipelined decoding.
 - **Exact.** Output matches the stock model token for token: `streamlx validate` checks it on a model that fits in RAM, and the tests (`python -m unittest discover -s tests`) on toy checkpoints. Drafts checked in one forward are the exception (see Limits).
 
 ## Serving numbers
 
-**M4 MacBook Air, 32 GB.** `streamlx serve <model>` with its defaults and thinking off, driven by a coding agent (pi): a cold first prompt of about 1,600 tokens, two or three requests per task. Checkpoints on a USB4 SSD (~3 GB/s peak).
+**M4 MacBook Air, 32 GB**, USB4 SSD (~3 GB/s peak), `streamlx serve` defaults. A pi coding task with two or three requests, replayed with fixed tool results for Qwen4 and Nano. Prefill covers the first uncached prompt (1,300–1,650 tokens). Thinking off where supported, low reasoning effort on Nano.
 
-| Model | Checkpoint | Pools | Prefill | Decode | Peak memory |
+| Model | Checkpoint | Decode pools | Prefill | Decode | Peak memory |
 |---|---|---|---|---|---|
-| Inkling-2-Mini, oQ4e | 16 GB | 12.8 GiB (all of it) | 210 tok/s | 21–23 tok/s | 16.2 GiB |
-| Qwen3.8-Flash-Next, oQ4e | 99 GB | 16.4–18.2 GiB | 56 tok/s | 5.8–7.7 tok/s | 23.7 GiB |
+| Inkling-2-Mini, oQ4e | 16 GB | 12.8 GiB (all experts) | 210 tok/s | 21–23 tok/s | 16.2 GiB |
+| Qwen4-35B-A3B, oQ4e | 35 GB | 16.9 GiB (all experts) | 136–167 tok/s | 21.2–23.3 tok/s | 20.3 GiB |
+| NemoChonk-Nano-95B-A7B Preview, oQ4e | 58 GB | 14.8–16.5 GiB | 73–79 tok/s | 9.5–10.5 tok/s | 23.7 GiB |
+| Qwen3.8-Flash-Next, oQ4e | 106 GB | 16.4–18.2 GiB | 56 tok/s | 5.8–7.7 tok/s | 23.7 GiB |
 | DeepSeek-V4.1-Flash, oQ2.5e | 343 GB | 8.9–10.7 GiB | 14 tok/s | 1.7–2.0 tok/s | 24.0 GiB |
-| Inkling-2-Small, oQ2e | 181 GB | 13.3–15.1 GiB | 26 tok/s | 1.3–1.5 tok/s | 23.9 GiB |
 
-A model larger than RAM is bound by the drive: more memory or a faster SSD means **more speed**. A model that fits is read into the pools at load and runs at mlx-lm's speed.
+When the pools hold every routed expert, decoding can reuse them all from RAM. Larger pools reduce the number of experts fetched from the SSD, and a faster drive shortens the wait for each read.
 
 ## Options
 
@@ -69,7 +70,7 @@ print(aggregate_stats(pools))      # hits, misses, fetch time
 
 ## Limits
 
-- Apple Silicon with macOS 14 or later (MLX's requirement) and Python 3.11 or later, one request at a time, local checkpoint directories.
+- Apple Silicon with macOS 14 or later and Python 3.11 or later. macOS 14 uses MLX 0.32.x. The server handles one request at a time from local checkpoint directories.
 - Pipelined decoding covers greedy requests; requests that sample or ask for logprobs decode plainly.
 - On models with attention head size 256 (Qwen3.5 / 3.6), long prefills use MLX's fused attention kernel, which differs from the stock path in the last bits.
 - Drafts checked in one forward (Inkling 2 Mini's draft head; any draft head or lookup drafts on a model whose experts are all in memory) go through other kernels than a forward of one token, so where two tokens are about tied the text can take the other one. `--draft-head none` decodes plainly.
@@ -95,4 +96,4 @@ The Mini's 16 GB 4-bit export fits a 32 GB Mac whole, with room for a long conve
 | 64k | 129 tok/s | 12 tok/s | 1.2 s | 19.6 GiB |
 | 128k | 90 tok/s | 8 tok/s | 1.9 s | 21.7 GiB |
 
-v0.3; interfaces may change.
+**v0.4.0** · Interfaces may change.

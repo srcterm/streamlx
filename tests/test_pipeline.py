@@ -405,6 +405,24 @@ class LayerShapes(unittest.TestCase):
                                                         want)))
                     tok = toy.pick(want)
 
+    def test_mistral5_hybrid_layers(self):
+        """Exercise both mlx-lm layouts' masks, recurrence and expert layers."""
+        from streamlx.mistral5 import Mistral5Text, ModelArgs
+
+        model = Mistral5Text(ModelArgs(
+            vocab_size=64, hidden_size=64, hybrid_layer_pattern="M*E",
+            num_attention_heads=2, head_dim=32, index_head_dim=32,
+            linear_num_key_heads=2, linear_num_value_heads=2,
+            linear_key_head_dim=32, linear_value_head_dim=16,
+            n_routed_experts=4, num_experts_per_tok=2,
+            moe_intermediate_size=64, moe_latent_size=32))
+        cache = make_prompt_cache(model)
+        # 32 tokens x 2 experts reaches mlx-lm's sorted gather path.
+        mx.eval(model(mx.arange(32)[None], cache=cache))
+        logits = model(mx.array([[32]]), cache=cache)
+        self.assertEqual(logits.shape, (1, 1, 64))
+        self.assertTrue(bool(mx.all(mx.isfinite(logits))))
+
     def test_hunyuan(self):
         from streamlx.pipeline_adapters import (WholeModelAdapter,
                                                 headless_adapter)
