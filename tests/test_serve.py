@@ -3,8 +3,14 @@ prompt cache must end where the stock loop leaves it (after the last token
 out, run once), because the next turn continues from it. A pipelined step
 can have run that token already."""
 import importlib.util
+import io
+import json
+import os
+import tempfile
 import types
 import unittest
+import weakref
+from unittest import mock
 
 import mlx.core as mx
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
@@ -53,6 +59,148 @@ class _Detokenizer:
 class _Tokenizer:
     eos_token_ids = ()
     detokenizer = _Detokenizer()
+
+
+class ModelSwitching(unittest.TestCase):
+    def test_registration(self):
+        with tempfile.TemporaryDirectory() as path:
+            self.assertEqual(serve._models([path], []), (path, {}, {}))
+            with mock.patch.dict(os.environ, HOME=path):
+                os.mkdir(path + "/dir=1")
+                self.assertEqual(serve._models(["~/dir=1"], [])[0], path + "/dir=1")
+            names = [f"mini={path}", f"nano={path}"]
+            _, models, defaults = serve._models(
+                names, ['mini={"enable_thinking":false,"preserve_thinking":true}',
+                        'mini={"reasoning_effort":"high"}'])
+            self.assertEqual(list(models), ["mini", "nano"])
+            self.assertEqual(defaults["mini"], {"reasoning_effort": "high",
+                                                 "preserve_thinking": True})
+            for specs in (names * 2, ["default_model=" + path]):
+                with self.assertRaises(ValueError):
+                    serve._models(specs, [])
+            for bad in ("other={}", "mini=[]", "mini", "mini={"):
+                with self.assertRaisesRegex(ValueError, "--model-args"):
+                    serve._models(names, [bad])
+
+    def test_handler_forwarding(self):
+        with mock.patch.object(serve, "_orig_http_server") as run:
+            for args, kwargs in [((), {}), ((), {"handler_class": object}),
+                                 ((object, object), {})]:
+                serve._run_http_server("localhost", 0, None, *args, **kwargs)
+                self.assertIs(run.call_args.kwargs["handler_class"], serve._Handler)
+
+    def test_handler(self):
+        cli = types.SimpleNamespace(allowed_origins=[], num_draft_tokens=0,
+                                    max_tokens=8, temp=0, top_p=1, top_k=0, min_p=0)
+
+        def request(path, body=None):
+            method = "POST" if body else "GET"
+            data = json.dumps(body).encode() if body else b""
+            headers = (f"{method} {path} HTTP/1.0\r\n"
+                       f"Content-Length: {len(data)}\r\n\r\n")
+            sock, response = mock.Mock(), bytearray()
+            sock.makefile.return_value = io.BytesIO(headers.encode() + data)
+            sock.sendall.side_effect = response.extend
+            serve._Handler(types.SimpleNamespace(cli_args=cli), sock,
+                           ("127.0.0.1", 0), None, system_fingerprint="test")
+            head, _, payload = response.partition(b"\r\n\r\n")
+            return int(head.split()[1]), json.loads(payload)
+
+        with mock.patch.dict(serve._CFG, models={"a": "/a", "b": "/b"}):
+            for suffix, ids in [("", ["a", "b"]), ("/b?x=1", ["b"]), ("/c", [])]:
+                status, result = request("/v1/models" + suffix)
+                self.assertEqual(status, 200)
+                self.assertEqual([m["id"] for m in result["data"]], ids)
+            status, result = request("/v1/chat/completions",
+                                     {"chat_template_kwargs": []})
+            self.assertEqual(status, 400)
+            self.assertIn("chat_template_kwargs", result["error"])
+
+    def test_standalone_reset(self):
+        provider = object.__new__(serve.StreamingModelProvider)
+        provider.model = object()
+        with mock.patch.dict(serve._STATE, clear=True), \
+                mock.patch.object(serve, "_GOV"), \
+                mock.patch.object(mx, "set_cache_limit"):
+            provider.reset()
+            self.assertIsNone(provider.model)
+
+    def test_release_before_load(self):
+        a = self.enterContext(tempfile.TemporaryDirectory())
+        b = self.enterContext(tempfile.TemporaryDirectory())
+        models = {"a": a, "a-fast": a, "b": b, "missing": b + "/gone"}
+        paged = mock.Mock()
+        self.enterContext(mock.patch.dict(serve._STATE, paged=paged))
+        self.enterContext(mock.patch.dict(serve._CFG, models=models))
+        self.enterContext(mock.patch.object(serve, "_GOV", serve.MemoryGovernor()))
+        self.enterContext(mock.patch.object(mx, "set_cache_limit"))
+        provider = serve.StreamingModelProvider(types.SimpleNamespace(
+            model=None, adapter_path=None, draft_model=None, chat_template=None,
+            trust_remote_code=False, use_default_chat_template=False,
+            chat_template_args={}))
+        loaded, closed, refs = [], [], []
+
+        def load(path, budget, **kwargs):
+            self.assertTrue(all(ref() is None for ref in refs))
+            self.assertEqual(closed, loaded)
+            self.assertIsNone(serve._GOV.slope)
+            self.assertEqual(budget, 2**30)
+            loaded.append(path)
+            tok = _Tokenizer()
+            tok.init_kwargs = {}
+            return types.SimpleNamespace(
+                model=mock.Mock(), tokenizer=tok, reader=None, pools={},
+                adapter=None, close=lambda: closed.append(path))
+
+        with mock.patch.object(serve, "load_session", load):
+            # Like mlx-lm's loop, keep the last return value across load().
+            previous = provider.load("default_model")
+            refs.extend(map(weakref.ref, (provider.model, provider.tokenizer)))
+            serve._GOV.slope = 123
+            provider.load("a-fast")
+            for name in (b, "missing"):  # raw path, unmounted directory
+                with self.assertRaises(ValueError):
+                    provider.load(name)
+            self.assertEqual(previous[0], provider.model)
+            with mock.patch.object(serve, "load_session", side_effect=OSError), \
+                    self.assertRaises(OSError):
+                provider.load("b")
+            self.assertIsNone(provider.model_key)
+            self.assertIsNone(provider.model)
+            provider.load("b")
+            provider.load("a")
+            self.assertEqual(loaded, [a, b, a])
+            self.assertEqual(paged.reset.call_count, 2)
+
+    def test_reasoning_is_per_request(self):
+        defaults = {"a": {"reasoning_effort": "none"},
+                    "b": {"enable_thinking": False}}
+        kwargs = serve._template_kwargs
+        with mock.patch.dict(serve._CFG, models={"a": "", "b": ""},
+                             template_args={"reasoning_effort": "high"},
+                             model_args=defaults):
+            override = {"reasoning_effort": 0.2}
+            self.assertEqual(kwargs("a", override), override)
+            self.assertEqual(kwargs("a", {"reasoning_effort": "high",
+                                          "chat_template_kwargs": override}), override)
+            self.assertEqual(kwargs("default_model", {}),
+                             {"reasoning_effort": "none", "enable_thinking": False})
+            self.assertEqual(kwargs("b", {}), {"enable_thinking": False})
+            self.assertEqual(kwargs("b", {"reasoning_effort": "high"}),
+                             {"reasoning_effort": "high"})
+            self.assertEqual(kwargs("b", {"reasoning_effort": "off"}),
+                             {"reasoning_effort": "off", "enable_thinking": False})
+
+    def test_deepseek_thinking_off(self):
+        messages = [{"role": "user", "content": "hello"}]
+        render = serve.chat_formats._v41_template
+        plain = render(messages, add_generation_prompt=True, enable_thinking=False)
+        for effort in ("none", "off", 0):
+            args = serve._template_kwargs("v41", {"reasoning_effort": effort})
+            prompt = render(messages, add_generation_prompt=True, **args)
+            self.assertEqual(prompt, plain)
+        with self.assertRaisesRegex(ValueError, "reasoning effort"):
+            render(messages, enable_thinking=True, reasoning_effort=101)
 
 
 class RequestEnd(unittest.TestCase):
@@ -305,8 +453,6 @@ class CacheGrowth(unittest.TestCase):
                            after_chunk=lambda *_a: [len(prompt)])
 
     def test_load_session_closes_resources_on_drafter_failure(self):
-        from unittest import mock
-
         from streamlx import session
 
         closed = []
@@ -346,8 +492,6 @@ class CacheGrowth(unittest.TestCase):
         model's own readers and, once it is open, the expert reader, then
         raises: load_session's cleanup starts only after it returns, and
         serve loads again on the next request."""
-        from unittest import mock
-
         from streamlx import integrate
 
         closed = []
@@ -381,8 +525,6 @@ class CacheGrowth(unittest.TestCase):
         next load computes the automatic budget again from the same start.
         (The budget was committed last before MemoryGovernor too: that part
         guards the order.)"""
-        from unittest import mock
-
         from streamlx import session
 
         G = 2**30
@@ -425,9 +567,7 @@ class CacheGrowth(unittest.TestCase):
                     mock.patch.object(serve, "resize_pools",
                                       side_effect=fake_resize), \
                     mock.patch.object(serve.chat_formats, "reply_framing",
-                                      return_value=False), \
-                    mock.patch.object(serve.chat_formats, "generation_suffix",
-                                      return_value=[]):
+                                      return_value=False):
                 with self.assertRaises(RuntimeError):
                     prov._load("/fake/model")
                 # Failed resize closed session and kept automatic mode intact
@@ -476,7 +616,8 @@ class TokenLogprob(unittest.TestCase):
     array."""
 
     def _steps(self, dtype, n=4):
-        args = types.SimpleNamespace(temperature=0.0, top_p=1.0, top_k=0,
+        args = types.SimpleNamespace(chat_template_kwargs=None,
+                                     temperature=0.0, top_p=1.0, top_k=0,
                                      min_p=0.0, xtc_probability=0.0,
                                      xtc_threshold=0.0)
         tok = types.SimpleNamespace(eos_token_ids=[0], encode=lambda s: [1])

@@ -612,6 +612,18 @@ class PagedPromptCache:
         self.root = Path(root)
         self.max_bytes = max_bytes
         self._pending_cap = pending_bytes
+        self._lock = threading.Lock()
+        self._cv = threading.Condition()
+        self._pending = 0
+        self._q: queue.Queue = queue.Queue()
+        self.reset()
+        threading.Thread(target=self._writer, daemon=True,
+                         name="streamlx-kv").start()
+
+    def reset(self) -> None:
+        """Finish the old model's writes and forget its index. Keep the
+        files and the one writer across model switches."""
+        self.flush()
         self._dir: Path | None = None   # per model, set on first use
         self._seed = b""
         self._segs: dict[str, _Seg] = {}
@@ -621,14 +633,8 @@ class PagedPromptCache:
         self._others: list = []   # other models' caches: (last used, bytes, dir)
         self._other_bytes = 0
         self._sliced_only: bool | None = None
-        self._lock = threading.Lock()
-        self._cv = threading.Condition()
-        self._pending = 0
-        self._q: queue.Queue = queue.Queue()
         self._cur = None    # active request: (tokens, last cut, last key)
         self.last = (0, 0)  # last fetch: (tokens restored, prompt tokens)
-        threading.Thread(target=self._writer, daemon=True,
-                         name="streamlx-kv").start()
 
     # -- keys ----------------------------------------------------------------
 
