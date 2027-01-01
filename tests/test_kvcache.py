@@ -59,6 +59,23 @@ class _Case(unittest.TestCase):
 
 
 class ReplacedWeights(_Case):
+    def test_switch_back(self):
+        a, b = toy.Checkpoint(), toy.Checkpoint(seed=1)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        pc = _server(self.root)
+        for ck in (a, b):
+            # Identical token IDs must miss on the other model. Switch
+            # immediately, with the write still queued.
+            self.assertEqual(pc.fetch_nearest_cache(ck.dir, TOKENS), (None, TOKENS))
+            cache = make_prompt_cache(ck.ref)
+            mx.eval(ck.ref(mx.array([TOKENS]), cache=cache))
+            pc.insert_cache(ck.dir, TOKENS, cache)
+            pc.reset()
+        for ck in (a, b):
+            self.assertEqual(self.restored(pc, ck, ck.ref), len(TOKENS))
+            pc.reset()
+
     def test_same_path_new_weights(self):
         # mlx-lm saves a small model as one model.safetensors (no index
         # file); a copy can keep the files' times; and an edit can sit

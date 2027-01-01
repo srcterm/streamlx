@@ -15,9 +15,10 @@ system recommends (--memory-gib), the expert pools take what that leaves
 checkpoint that carries a supported draft head (Qwen3.8, Qwen4,
 DeepSeek-V4.1, Inkling 2, Mistral 5) uses it for greedy decoding.
 
-The model must be a LOCAL directory (the byte-range reader needs the shards on
-disk). Requests are handled sequentially: concurrent batching multiplies the
-per-step expert working set and collapses cache hit rates.
+Use --model NAME=DIR repeatedly to let clients choose a local checkpoint by
+name. Only one is loaded at a time, between requests. Requests are handled
+sequentially: concurrent batching multiplies the per-step expert working set
+and collapses cache hit rates.
 
 MLX's default buffer-cache limit is ~95% of RAM, so freed buffers are
 hoarded forever; with most of that wired for Metal, a long agent session
@@ -104,6 +105,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import gc
 import itertools
 import json
 import math
@@ -111,6 +113,8 @@ import os
 import shutil
 import sys
 import time
+import weakref
+from http.server import ThreadingHTTPServer
 
 import mlx.core as mx
 import mlx_lm.server as srv
@@ -136,8 +140,8 @@ from streamlx.integrate import (
 from streamlx.kvcache import PagedPromptCache, settled_bytes, stored_bytes
 from streamlx.session import PREFILL_STEP, _close_all, load_session, prefill_prompt
 
-_CFG = {"trust": False, "tokenizer_config": {},
-        "draft_head": "auto", "draft_k": None}
+_CFG = {"models": {}, "model_args": {}, "template_args": {}, "memory": {},
+        "trust": False, "tokenizer_config": {}, "draft_head": "auto", "draft_k": None}
 _STATE = {"pools": None, "reader": None}
 
 
@@ -147,6 +151,15 @@ _orig_sampler = srv._make_sampler
 def _recording_sampler(args, tokenizer):
     # What the request asked for: stream_generate only gets the closures.
     _STATE["args"] = args
+    # Thinking settings can change the generation prompt even on the same
+    # model. Match the template arguments mlx-lm used for this request.
+    template = args.chat_template_kwargs or {}
+    if template != _STATE.get("suffix_args"):
+        suffix = chat_formats.generation_suffix(tokenizer, template)
+        if suffix and suffix != _STATE.get("suffix"):
+            print(f"[streamlx] history ends before "
+                  f"{tokenizer.decode(suffix)!r}", file=sys.stderr)
+        _STATE.update(suffix=suffix, suffix_args=template)
     sampler = _orig_sampler(args, tokenizer)
     picked = _STATE["picked"] = collections.deque(maxlen=8)
 
@@ -760,8 +773,72 @@ def _instrumented(fn):
 srv.stream_generate = _instrumented(srv.stream_generate)
 
 
+def _model_name(name: str) -> str:
+    models = _CFG["models"]
+    return next(iter(models)) if models and name == "default_model" else name
+
+
+def _update_template_args(args: dict, overrides: dict) -> None:
+    # Replace the pair so a default like enable_thinking=False cannot
+    # contradict a later request for "high".
+    if "enable_thinking" in overrides or "reasoning_effort" in overrides:
+        args.pop("enable_thinking", None)
+        args.pop("reasoning_effort", None)
+    args.update(overrides)
+
+
+def _template_kwargs(name: str, body: dict) -> dict:
+    """Resolve the chat template once per request, including its thinking mode."""
+    overrides = body.get("chat_template_kwargs")
+    if overrides is not None and not isinstance(overrides, dict):
+        raise ValueError("chat_template_kwargs must be an object")
+    args = _CFG["template_args"].copy()
+    _update_template_args(args, _CFG["model_args"].get(_model_name(name), {}))
+    if (effort := body.get("reasoning_effort")) is not None:
+        _update_template_args(args, {"reasoning_effort": effort})
+    _update_template_args(args, overrides or {})
+    # mlx-lm otherwise supplies enable_thinking=True even for Qwen4's "off".
+    if args.get("reasoning_effort") in ("off", "none", 0):
+        args.setdefault("enable_thinking", False)
+    return args
+
+
+class _Handler(srv.APIHandler):
+    def handle_models_request(self):
+        if not _CFG["models"]:
+            return super().handle_models_request()
+        name = self.path.split("?", 1)[0].removeprefix("/v1/models").lstrip("/")
+        data = [{"id": key, "object": "model", "created": self.created}
+                for key in _CFG["models"] if not name or key == name]
+        self._set_completion_headers(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"object": "list", "data": data}).encode())
+
+    def validate_model_parameters(self):
+        super().validate_model_parameters()
+        self.chat_template_kwargs = _template_kwargs(self.requested_model, self.body)
+
+
+_orig_http_server = srv._run_http_server
+
+
+def _run_http_server(host, port, response_generator,
+                     server_class=ThreadingHTTPServer, handler_class=None):
+    # Use our handler whether or not mlx-lm's run() forwards its default.
+    return _orig_http_server(host, port, response_generator,
+                             server_class=server_class, handler_class=_Handler)
+
+
 class StreamingModelProvider(srv.ModelProvider):
     def load(self, model_path, adapter_path=None, draft_model_path=None):
+        if _CFG["models"]:
+            name = _model_name(model_path)
+            if name not in _CFG["models"]:
+                raise ValueError(f"Unknown model: {name}")
+            super().load(_CFG["models"][name], adapter_path, draft_model_path)
+            # mlx-lm's loop keeps these two locals until the next load
+            # returns. Its sequential path uses the provider's attributes.
+            return weakref.proxy(self.model), weakref.proxy(self.tokenizer)
         # Single-model server: clients send arbitrary model names in the
         # request body (opencode, most OpenAI SDKs). Treat any requested name
         # as an alias of the model loaded at startup; the stock provider
@@ -770,10 +847,33 @@ class StreamingModelProvider(srv.ModelProvider):
             return self.model, self.tokenizer
         return super().load(model_path, adapter_path, draft_model_path)
 
+    def reset(self):
+        global _GOV
+        if self.model is not None:
+            paged = _STATE.get("paged")
+            if paged is not None:
+                paged.reset()
+            mx.synchronize()
+            _close_all(_STATE.get("decoder"), getattr(self, "_session", None))
+            self._session = None
+            _STATE.clear()
+            _STATE.update(paged=paged, pools=None, reader=None)
+            _GOV = MemoryGovernor(**_CFG["memory"])
+            mx.set_cache_limit(_GOV.mlx_cache_bytes)
+        super().reset()
+        gc.collect()
+        mx.clear_cache()
+
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
         if adapter_path is not None or draft_model_path is not None:
             raise ValueError("adapters/draft models not supported with "
                              "expert streaming")
+        # A removable drive may have gone away since startup.
+        if _CFG["models"]:
+            if not os.path.isdir(model_path):
+                raise ValueError(f"no checkpoint directory at {model_path}")
+            self.reset()
+            print(f"[streamlx] loading {model_path}", file=sys.stderr)
         auto = _GOV.budget_bytes is None
         # (an automatic budget is set below, once what else is resident is
         # known: the pools start small)
@@ -813,19 +913,14 @@ class StreamingModelProvider(srv.ModelProvider):
             if chat_formats.think_markers(tokenizer):
                 print("[streamlx] reasoning between [THINK] and [/THINK]",
                       file=sys.stderr)
-            suffix = chat_formats.generation_suffix(
-                tokenizer, self.cli_args.chat_template_args)
-            if suffix:
-                print(f"[streamlx] history ends before "
-                      f"{tokenizer.decode(suffix)!r}", file=sys.stderr)
         except BaseException:
             _close_all(dec, sess)
             raise
 
         _STATE["pools"], _STATE["reader"] = pools, sess.reader
         _STATE["decoder"] = dec
-        _STATE["suffix"] = suffix
         _GOV.budget_bytes = max_budget
+        self._session = sess
         self.model_key = (model_path, adapter_path, draft_model_path)
         self.model = model
         self.tokenizer = tokenizer
@@ -852,9 +947,55 @@ def _mlx_cache_bytes(value: str) -> int | None:
     raise argparse.ArgumentTypeError("expected auto or a nonnegative GiB limit")
 
 
+def _models(specs, template_args):
+    """Keep the original single-directory mode unless a name or a second
+    checkpoint was supplied. Named models load on the first request."""
+    from streamlx.integrate import _checkpoint_loader
+
+    models, defaults = {}, {}
+    for spec in specs:
+        name, sep, path = spec.partition("=")
+        if not sep or os.path.isdir(os.path.expanduser(spec)):
+            name, path = None, spec
+        path = os.path.expanduser(path)
+        if not os.path.isdir(path):
+            raise ValueError(f"no checkpoint directory at {path}")
+        _checkpoint_loader(path)
+        if name is None:
+            if len(specs) == 1 and not template_args:
+                return path, {}, {}
+            name = os.path.basename(os.path.abspath(path))
+        if not name.strip() or name == "default_model" or name in models:
+            raise ValueError(f"invalid or duplicate model name: {name!r}")
+        models[name] = os.path.abspath(path)
+    for spec in template_args:
+        name, sep, raw = spec.partition("=")
+        if not sep:
+            raise ValueError("--model-args expects NAME=JSON")
+        if name not in models:
+            raise ValueError(f"--model-args: unknown model {name!r}")
+        try:
+            args = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"--model-args: invalid JSON for {name!r}: {e}") from None
+        if not isinstance(args, dict):
+            raise ValueError("--model-args expects NAME=JSON with a JSON object")
+        _update_template_args(defaults.setdefault(name, {}), args)
+    return None, models, defaults
+
+
 def main() -> None:
     global _GOV
-    ap = argparse.ArgumentParser(add_help=False)
+    ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ap.add_argument("--model", action="append", default=[], metavar="[NAME=]DIR",
+                    help="local checkpoint, repeat to switch by request model "
+                         "(first is default, names default to directory names)")
+    ap.add_argument("--model-args", action="append", default=[], metavar="NAME=JSON",
+                    help="chat template defaults for this model, repeatable")
+    # Listed in mlx-lm's help. Merge it here so requests can replace both
+    # thinking settings before the template sees them.
+    ap.add_argument("--chat-template-args", type=json.loads, default={},
+                    help=argparse.SUPPRESS)
     ap.add_argument("--budget-gib", type=float, default=None,
                     help="most RAM the expert pools take (default: what "
                          "--memory-gib leaves; 8 without a limit)")
@@ -891,29 +1032,28 @@ def main() -> None:
                          "system recommends; 0: no limit")
     ours, rest = ap.parse_known_args()
     if {"-h", "--help"} & set(rest):   # ours, then mlx_lm.server's own
-        print("streamlx serve <model dir> [options]\n\nstreamlx options:")
+        print("streamlx serve DIR | --model NAME=DIR ... [options]\n\nstreamlx options:")
         print(ap.format_help().split("options:", 1)[-1].rstrip())
         print("\nmlx_lm.server options:\n", flush=True)
         sys.argv = [sys.argv[0]] + rest
         srv.main()
-    mp = argparse.ArgumentParser(add_help=False)
-    mp.add_argument("--model")
-    model = mp.parse_known_args(rest)[0].model
-    if model:  # what would fail in the server's thread fails here instead
-        if not os.path.isdir(model):
-            raise SystemExit(f"streamlx serve: no checkpoint directory at "
-                             f"{model}")
-        from streamlx.integrate import _checkpoint_loader
-        try:
-            _checkpoint_loader(model)
-        except ImportError as e:
-            raise SystemExit(f"streamlx serve: {e}") from None
-    _GOV = MemoryGovernor(
+    try:
+        model, models, defaults = _models(ours.model, ours.model_args)
+    except (ValueError, ImportError) as e:
+        raise SystemExit(f"streamlx serve: {e}") from None
+    if model:
+        rest += ["--model", model]
+    if not isinstance(ours.chat_template_args, dict):
+        ap.error("--chat-template-args expects a JSON object")
+    _CFG.update(models=models, model_args=defaults,
+                template_args=ours.chat_template_args)
+    _CFG["memory"] = dict(
         memory_bytes=(memory_limit() if ours.memory_gib is None
                       else int(ours.memory_gib * 2**30)),
         budget_bytes=(None if ours.budget_gib is None
                       else int(ours.budget_gib * 2**30)),
         mlx_cache_bytes=ours.mlx_cache_bytes)
+    _GOV = MemoryGovernor(**_CFG["memory"])
     _CFG["trust"] = ours.trust_remote_code
     _CFG["draft_head"], _CFG["draft_k"] = ours.draft_head, ours.draft_k
     try:
@@ -955,6 +1095,7 @@ def main() -> None:
         # costs 3 GiB more there and gains little more.
         rest += ["--prefill-step-size", str(PREFILL_STEP)]
     srv.ModelProvider = StreamingModelProvider
+    srv._run_http_server = _run_http_server
     sys.argv = [sys.argv[0]] + rest
     srv.main()
 

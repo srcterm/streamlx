@@ -147,10 +147,11 @@ def render_v41(messages, tools=None, thinking: bool = False, effort=None,
         if not turns or turns[0]["role"] != "system":
             turns.insert(0, {"role": "system", "content": ""})
         turns[0]["tools"] = tools
-    effort = _EFFORT["high"] if effort is None else _EFFORT.get(effort, effort)
-    if not (isinstance(effort, int) and 1 <= effort <= 100):
-        raise ValueError(f"reasoning effort {effort!r}: 1-100 or "
-                         f"{' / '.join(_EFFORT)}")
+    if thinking:
+        effort = _EFFORT["high"] if effort is None else _EFFORT.get(effort, effort)
+        if not (isinstance(effort, int) and 1 <= effort <= 100):
+            raise ValueError(f"reasoning effort {effort!r}: 1-100 or "
+                             f"{' / '.join(_EFFORT)}")
     # with tools every past turn keeps its thinking
     drop = not any(t.get("tools") for t in turns)
     last_user = max(

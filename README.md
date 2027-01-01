@@ -41,6 +41,17 @@ When the pools hold every routed expert, decoding can reuse them all from RAM. L
 
 ## Options
 
+To switch models on one server, register local checkpoints by name. `/v1/models` lists the names. Set `model` in each request or omit it to use the first one.
+
+```sh
+streamlx serve --model mini=/path/to/inkling-2-mini --model nano=/path/to/nemochonk-nano \
+  --model-args mini='{"reasoning_effort":"none"}' --model-args nano='{"reasoning_effort":"low"}'
+```
+
+The server loads one model at a time, between requests. Each model reuses its own SSD prompt cache. Two names for the same directory can use different settings without reloading the weights.
+
+`--model-args` overrides `--chat-template-args` per model. A request can override either with `reasoning_effort` or `chat_template_kwargs` (highest priority). Setting `reasoning_effort` or `enable_thinking` replaces both thinking defaults. Supported values depend on the chat template.
+
 `streamlx serve` takes every `mlx_lm.server` flag (`--port`, `--host`, `--temp`, `--chat-template-args`, ...) plus:
 
 | Flag | Default | |
