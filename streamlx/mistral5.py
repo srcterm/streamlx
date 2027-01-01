@@ -21,23 +21,16 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.base import (
-    BaseModelArgs,
-    create_attention_mask,
-    create_ssm_mask,
-)
+from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
-from mlx_lm.models.gated_delta import (
-    compute_g,
-    gated_delta_kernel,
-    gated_delta_ops,
-    normalize_qk,
-)
-from mlx_lm.models.switch_layers import (
-    SwitchLinear,
-    _gather_sort,
-    _scatter_unsort,
-)
+
+try:  # mlx-lm #2082 moved the shared layers out of models
+    from mlx_lm.layers import moe, recurrent as delta
+    from mlx_lm.layers.attention import create_attention_mask
+    from mlx_lm.layers.recurrent import create_ssm_mask
+except ModuleNotFoundError:  # mlx-lm 0.32.1 and 0.32.2
+    from mlx_lm.models import gated_delta as delta, switch_layers as moe
+    from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
 from .pipeline_adapters import StandardMoEAdapter, VlmTextModel
 from .stindex import read_config
@@ -174,7 +167,7 @@ class FFN(nn.Module):
     def __init__(self, dims, hidden, limit, *, experts=None):
         super().__init__()
         linear = (nn.Linear if experts is None
-                  else partial(SwitchLinear, num_experts=experts))
+                  else partial(moe.SwitchLinear, num_experts=experts))
         self.w1 = linear(dims, hidden, bias=False)
         self.w2 = linear(hidden, dims, bias=False)
         self.activation = partial(_clamped_relu2, limit=float(limit))
@@ -186,11 +179,11 @@ class FFN(nn.Module):
         srt = indices.size >= 64              # mlx-lm's sorting threshold
         idx, inv = indices, None
         if srt:
-            x, idx, inv = _gather_sort(x, indices)
+            x, idx, inv = moe._gather_sort(x, indices)
         y = self.w1(x, idx, sorted_indices=srt)
         y = self.w2(self.activation(y), idx, sorted_indices=srt)
         if srt:
-            y = _scatter_unsort(y, inv, indices.shape)
+            y = moe._scatter_unsort(y, inv, indices.shape)
         return y.squeeze(-2)
 
 
@@ -279,8 +272,8 @@ def _delta_product(q, k, v, g, beta, state):
     (zeros on the others, whose reads are dropped)."""
     b, t, h, r, dk = k.shape
     dv = v.shape[-1]
-    q, k = normalize_qk(q.astype(F32), k.astype(F32), inv_scale=dk**-0.5,
-                        eps=1e-6)
+    q, k = delta.normalize_qk(q.astype(F32), k.astype(F32),
+                              inv_scale=dk**-0.5, eps=1e-6)
     n = t * r
     k = k.swapaxes(2, 3).reshape(b, n, h, dk)
     v = v.astype(F32).swapaxes(2, 3).reshape(b, n, h, dv)
@@ -291,8 +284,8 @@ def _delta_product(q, k, v, g, beta, state):
                        axis=2).reshape(b, n, h, dk)
     if state is None:
         state = mx.zeros((b, h, dv, dk), F32)
-    run = (gated_delta_kernel if mx.default_device() == mx.gpu
-           else gated_delta_ops)
+    run = (delta.gated_delta_kernel if mx.default_device() == mx.gpu
+           else delta.gated_delta_ops)
     y, state = run(q, k, v, g, beta, state)
     return y.reshape(b, t, r, h, dv)[:, :, -1], state
 
@@ -341,7 +334,7 @@ class GDPAttention(nn.Module):
         q = z[..., :self.n_q].reshape(b, t, h, dk)
         k = z[..., self.n_q:self.n_q + self.n_k].reshape(b, t, h, r, dk)
         v = z[..., self.n_q + self.n_k:].reshape(b, t, h, r, dv)
-        g = compute_g(self.A_log, db[..., :h], self.dt_bias)
+        g = delta.compute_g(self.A_log, db[..., :h], self.dt_bias)
         if self.lower is not None:
             g = mx.maximum(g, math.exp(self.lower))
         beta = mx.sigmoid(db[..., h:].astype(F32)).reshape(b, t, h, r)

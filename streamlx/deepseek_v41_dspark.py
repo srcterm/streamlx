@@ -1,8 +1,7 @@
 """DeepSeek-V4.1's DSpark draft head for the pipeline, on mlx-vlm's V4.1 modules.
 
-Standalone until mlx-vlm ships a V4.1 drafter (mlx-vlm PR #2678): then delete
-this file and the dispatch in pipeline_adapters.load_drafter. Nothing else
-imports it.
+Reads the oQ head in place, keeping its confidence head and streaming the
+stages' routed experts through the target's reader.
 
 The checkpoint ships the head as language_model.mtp.{0,1,2}: 3 stages, each a
 V4.1 block (hyper-connections, MLA attention, a 128-expert top-3 MoE) whose

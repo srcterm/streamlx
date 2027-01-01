@@ -78,8 +78,16 @@ class CheckpointFiles(unittest.TestCase):
                 add(f"model.llm.layers.2.mlp.experts.{p}_weight", "U8", [4, 8, 8], 256)
                 add(f"model.llm.layers.2.mlp.experts.{p}_weight_scale", "F8_E4M3", [4, 8, 1], 32)
                 add(f"model.llm.layers.2.mlp.experts.{p}_weight_amax", "F32", [4], 16)
+            for p in ("gate_proj", "up_proj", "down_proj"):
+                key = f"model.language_model.layers.3.mlp.switch_mlp.{p}"
+                add(key + ".weight", "U32", [4, 8, 4], 512)
+                add(key + ".scales", "BF16", [4, 8, 1], 64)
             syn_dir = Path(tmp) / "syn[1]"
             syn_dir.mkdir()
+            # The quantization table can use the other wrapper order.
+            (syn_dir / "config.json").write_text(json.dumps({"quantization": {
+                "language_model.model.layers.3.mlp.switch_mlp.up_proj":
+                    {"bits": 4, "group_size": 32}}}))
             raw = json.dumps(hdr).encode()
             with open(syn_dir / "model.safetensors", "wb") as f:
                 f.write(struct.pack("<Q", len(raw)))
@@ -100,6 +108,8 @@ class CheckpointFiles(unittest.TestCase):
             self.assertTrue(l2["gate_up_proj"]["global_scale"].derived)
             self.assertEqual(l2["gate_up_proj"]["weight"].dtype, "U32")
             self.assertEqual(l2["gate_up_proj"]["scales"].dtype, "U8")
+            self.assertEqual(sidx.quant_params(sidx.switch_triples(3)["up_proj"]),
+                             (32, 8, 4, 32, "affine"))
 
     def test_vlm_export_shim_needs_a_readable_index(self):
         """No index is a single-file checkpoint (None, as is a native

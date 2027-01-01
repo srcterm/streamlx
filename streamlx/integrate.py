@@ -13,7 +13,6 @@ dependency of expert streaming.
 
 from __future__ import annotations
 
-import importlib.util
 import itertools
 import time
 import weakref
@@ -1031,63 +1030,38 @@ def _routed_topk(model_dir: str, default: int = 8) -> int:
     return default
 
 
-def _vlm_hint(model: str, version: str) -> str:
-    """What to run when `model`'s code in mlx-vlm is missing: an upgrade to
-    the release that has it (a plain `pip install` leaves an older mlx-vlm
-    as it is)."""
-    return (f"{model} needs mlx-vlm {version} or later: "
-            f"pip install -U 'mlx-vlm>={version}'")
-
-
 def _checkpoint_loader(model_dir: str):
-    """The loader for a checkpoint mlx-lm can't run: DeepSeek-V4.1 with Engram
-    layers (mlx-lm refuses them), Qwen3.8 and Qwen4 (not in mlx-lm): mlx-vlm
-    has them. Also handles StreamLX's Mistral 5 model and oQ exports of
-    Inkling 2. Raises ImportError with installation hints for missing models."""
+    """Choose a checkpoint-specific loader, or None for mlx-lm's own loader."""
     from .stindex import read_config
 
     try:
         cfg = read_config(model_dir)
     except (OSError, ValueError):
         return None
-    if (cfg.get("model_type") == "deepseek_v41"
+    mt = cfg.get("model_type")
+    if (mt == "deepseek_v41"
             and (cfg.get("text_config") or cfg).get("engram_layer_ids")):
-        try:
-            from .deepseek_v41 import load_v41
-        except ImportError as e:
-            raise ImportError(_vlm_hint("DeepSeek-V4.1 with Engram layers",
-                                        "0.7.12")) from e
+        from .deepseek_v41 import load_v41
+
         return load_v41
-    if cfg.get("model_type") in ("qwen4_exp", "qwen4_moe"):
-        qwen4 = cfg["model_type"] == "qwen4_moe"
-        hint = (_vlm_hint("Qwen4", "0.8.3") if qwen4
-                else _vlm_hint("Qwen3.8", "0.7.12"))
-        try:
-            from .qwen4_exp import load_qwen4_exp
-        except ImportError as e:
-            raise ImportError(hint) from e
-        if (qwen4 and importlib.util.find_spec("mlx_vlm.models.qwen4_moe")
-                is None):
-            raise ImportError(hint)
+    if mt in ("qwen4_exp", "qwen4_moe"):
+        from .qwen4_exp import load_qwen4_exp
+
         return load_qwen4_exp
-    if cfg.get("model_type") == "mistral_large5":
+    if mt == "mistral_large5":
         from .mistral5 import load_mistral5
 
         return load_mistral5
-    if cfg.get("model_type") in ("inkling2", "inkling2_loop"):
+    if mt in ("inkling2", "inkling2_loop"):
+        hint = ("Inkling 2 Small and Mini need mlx-lm #2086. Run "
+                "pip install git+https://github.com/ml-explore/mlx-lm@"
+                "e2b5bbd3bd9d186dea895e60802aa765e70b9d93")
         try:
             import mlx_lm.models.inkling2  # noqa: F401
         except ImportError as e:
-            raise ImportError(
-                "Inkling 2 needs mlx-lm with its inkling2 model, still an open "
-                "pull request: pip install "
-                "git+https://github.com/ml-explore/mlx-lm@refs/pull/2061/head"
-            ) from e
-        if cfg["model_type"] == "inkling2_loop" and not _has_loop():
-            raise ImportError(
-                "Inkling 2 Mini needs mlx-lm with the looped inkling2 model, "
-                "still an open pull request: pip install "
-                "git+https://github.com/ml-explore/mlx-lm@refs/pull/2086/head")
+            raise ImportError(hint) from e
+        if mt == "inkling2_loop" and not _has_loop():
+            raise ImportError(hint)
         from .inkling2 import is_oq_export, load_inkling2
 
         if is_oq_export(cfg):

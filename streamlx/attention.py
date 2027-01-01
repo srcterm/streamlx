@@ -21,8 +21,7 @@ from __future__ import annotations
 import mlx.core as mx
 
 _SDPA = mx.fast.scaled_dot_product_attention
-_HAS_FUSED = "force_fused" in (_SDPA.__doc__ or "")
-_FUSED = _HAS_FUSED
+_FUSED = True
 _LIMIT = 256 * 2**20
 _BUILDS: dict = {}   # call class -> whether the stock call builds scores
 _SAVED_PEAK = 0      # highest peak observed before a probe had to reset it
@@ -111,5 +110,5 @@ def install(limit_bytes: int = _LIMIT, fused: bool = True) -> None:
     path (bitwise the unfused stock output) even where MLX could fuse."""
     global _LIMIT, _FUSED
     _LIMIT = limit_bytes
-    _FUSED = fused and _HAS_FUSED
+    _FUSED = fused
     mx.fast.scaled_dot_product_attention = _attend

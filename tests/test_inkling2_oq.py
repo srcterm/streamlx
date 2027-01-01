@@ -49,9 +49,7 @@ class LoopMapping(unittest.TestCase):
 
 
 class LoopedModelInstall(unittest.TestCase):
-    """A looped Inkling 2 checkpoint (the Mini) on an mlx-lm without the
-    looped model is refused with the pull request that has it, not passed on
-    to fail in mlx-lm."""
+    """Direct both missing and incomplete Inkling installs to the tested revision."""
 
     def test_names_the_looped_model(self):
         import json
@@ -63,13 +61,13 @@ class LoopedModelInstall(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with open(f"{d}/config.json", "w") as f:
                 json.dump({"model_type": "inkling2_loop"}, f)
+            with mock.patch.object(integrate, "_has_loop", lambda: False):
+                with self.assertRaisesRegex(ImportError, "mlx-lm@e2b5bbd"):
+                    integrate._checkpoint_loader(d)
             try:
                 import mlx_lm.models.inkling2  # noqa: F401
             except ImportError:
-                self.skipTest("needs an mlx-lm with the inkling2 model")
-            with mock.patch.object(integrate, "_has_loop", lambda: False):
-                with self.assertRaisesRegex(ImportError, "pull/2086"):
-                    integrate._checkpoint_loader(d)
+                return
             with mock.patch.object(integrate, "_has_loop", lambda: True):
                 self.assertIsNone(integrate._checkpoint_loader(d))
 
